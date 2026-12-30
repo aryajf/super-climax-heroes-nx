@@ -1,0 +1,90 @@
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -929,6 +929,12 @@
+ extern "C" const uint32_t* WiinxBootSplash(uint32_t* width, uint32_t* height) __attribute__((weak));
+ void MemorySlowPathReport(char* out, size_t size);  // (cpu/memory.cpp) Phase 5b.3
+ void SwitchBootSplashRelease() noexcept;
++// (a game native, weak) the splash drawn by the game's overlays from the start:
++// how many frames it is given to come up in (a fade), 0 for the picture above
++extern "C" uint32_t WiinxEarlySplash() __attribute__((weak));
++#if defined(WIINX_NATIVE_GX)
++namespace dol::gx_native { bool show_early(uint32_t presents); }  // (platform/gpu/gx_native.h)
++#endif
+ #endif
+ 
+ uint32_t VI_HLE_DebugPresentCount();
+@@ -972,6 +978,15 @@
+ std::atomic<bool> g_bootSplashActive{false};  // instead of the console: stdout as SwitchConsoleBegin left it
+ 
+ bool SwitchBootSplashShow() noexcept {
++#if defined(WIINX_NATIVE_GX)
++    // One picture from here to the game, drawn by the renderer alone: with
++    // libnx's framebuffer first, the screen was black for the moment deko3d took
++    // the window, in the middle of the splash (super-climax-heroes-nx run 2).
++    if (const uint32_t presents = WiinxEarlySplash ? WiinxEarlySplash() : 0;
++        presents != 0 && dol::gx_native::show_early(presents)) {
++        return true;
++    }
++#endif
+     uint32_t width = 0, height = 0;
+     const uint32_t* pixels = WiinxBootSplash ? WiinxBootSplash(&width, &height) : nullptr;
+     if (pixels == nullptr || width == 0 || height == 0) {
+--- a/src/platform/fs/dvd.cpp
++++ b/src/platform/fs/dvd.cpp
+@@ -49,6 +49,10 @@
+ #include "console_region.h"
+ #include "generated/RuntimeConfig.h"
+ 
++// (a game native, weak) a file of the disc is about to be read, the path it has
++// on the card: how far a game's start has come. At every read: it is to be quick.
++extern "C" void WiinxDiscFileRead(const char* path) __attribute__((weak));
++
+ namespace fs = std::filesystem;
+ 
+ // ============================================================================
+@@ -431,6 +435,9 @@
+         SwitchPinCurrentThread(1);
+ #endif
+     });
++    if (WiinxDiscFileRead) {
++        WiinxDiscFileRead(path.c_str());
++    }
+     const auto began = std::chrono::steady_clock::now();
+     bool ahead = false;
+     const auto result = reader.Read(path.string(), offset, length, destination, &ahead);
+--- a/src/platform/gpu/gx_native.h
++++ b/src/platform/gpu/gx_native.h
+@@ -19,6 +19,11 @@
+ // runs as the game's code natively, so there is no native GXInit to start it
+ // from). False if deko3d could not start.
+ bool initialize();
++// The same early in the boot, for a game whose splash its overlays draw
++// (WiinxEarlySplash): `presents` frames of the overlays alone, then the render
++// thread, which goes on presenting them while the game loads. False if deko3d
++// could not start.
++bool show_early(uint32_t presents);
+ 
+ // FIFO bytes in the order the game wrote them; a packet cut off at the end
+ // waits for the rest
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -2371,6 +2371,19 @@
+   --g_thread.gameWaiting;
+ }
+ 
++bool show_early(uint32_t presents) {
++  if (!initialize()) {
++    return false;
++  }
++  for (uint32_t i = 1; i < presents; ++i) {  // (initialize presented the first)
++    present_now(0);
++  }
++  Packet nothing;  // (a display source of no size changes nothing: the thread starts)
++  nothing.kind = Packet::Kind::DisplaySource;
++  push(std::move(nothing));
++  return true;
++}
++
+ wiinx::gx::State& state() { return renderer().state; }
+ 
+ Counts take_counts() {

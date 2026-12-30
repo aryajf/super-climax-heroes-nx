@@ -1,0 +1,131 @@
+--- a/src/platform/fs/dvd.cpp
++++ b/src/platform/fs/dvd.cpp
+@@ -1163,30 +1163,39 @@
+ // The listing begun while the start menu is up, on a thread of its own: 1.3 s
+ // with a loading bar and nothing else to do it beside, 4.8 s with the HD
+ // textures read at the same time (super-climax-heroes-nx testing run 3).
++// One for each disc folder the start menu offers (WiinxDiscDirName).
+ struct EarlyScan {
+     std::thread thread;
+     std::string root;
+     std::vector<FoundFile> found;
+     bool whole = false;
+ };
+-static EarlyScan g_earlyScan;
++static EarlyScan g_earlyScans[2];
+ 
+ void DVD_HLE_PrescanDiscBegin(const char* root) {
+-    if (g_earlyScan.thread.joinable()) {
++    for (EarlyScan& scan : g_earlyScans) {
++        if (scan.root == root) {
++            return;
++        }
++        if (!scan.root.empty()) {
++            continue;
++        }
++        scan.root = root;
++        scan.thread = std::thread([&scan] {
++            const fs::path from = scan.root;
++            scan.found.reserve(4096);
++            scan.whole = ScanDirectoryFast(from / "files", "/", scan.found) &&
++                         ScanDirectoryFast(from / "sys", "/sys/", scan.found);
++        });
+         return;
+     }
+-    g_earlyScan.root = root;
+-    g_earlyScan.thread = std::thread([] {
+-        const fs::path from = g_earlyScan.root;
+-        g_earlyScan.found.reserve(4096);
+-        g_earlyScan.whole = ScanDirectoryFast(from / "files", "/", g_earlyScan.found) &&
+-                            ScanDirectoryFast(from / "sys", "/sys/", g_earlyScan.found);
+-    });
+ }
+ 
+ void DVD_HLE_PrescanDiscEnd() {
+-    if (g_earlyScan.thread.joinable()) {
+-        g_earlyScan.thread.join();
++    for (EarlyScan& scan : g_earlyScans) {
++        if (scan.thread.joinable()) {
++            scan.thread.join();
++        }
+     }
+ }
+ #endif
+@@ -1204,10 +1213,16 @@
+ #if defined(__SWITCH__)
+     DVD_HLE_PrescanDiscEnd();
+     std::vector<FoundFile> found;
+-    bool fast = g_earlyScan.whole && fs::path(g_earlyScan.root) == rootPath;
+-    if (fast) {
+-        found = std::move(g_earlyScan.found);
+-    } else {
++    bool fast = false;
++    for (EarlyScan& scan : g_earlyScans) {
++        if (scan.whole && fs::path(scan.root) == rootPath) {
++            found = std::move(scan.found);
++            fast = true;
++        }
++        scan.found = {};  // (the disc not chosen)
++    }
++    if (!fast) {
++        found.clear();
+         fast = ScanDirectoryFast(rootPath / "files", "/", found) && ScanDirectoryFast(rootPath / "sys", "/sys/", found);
+     }
+     if (fast) {
+--- a/src/platform/gpu/custom_textures_switch.cpp
++++ b/src/platform/gpu/custom_textures_switch.cpp
+@@ -25,6 +25,10 @@
+ 
+ void SwitchBootLogExternal(const char* text) noexcept;  // (app/main.cpp) boot.log
+ 
++// The pack's file beside the NRO, for a game with more than one (its start
++// menu's choice, read once as the textures are first asked for).
++extern "C" const char* WiinxTexturePackName() __attribute__((weak));
++
+ namespace custom_textures {
+ namespace {
+ 
+@@ -192,7 +196,9 @@
+     return image;
+ }
+ 
+-// ---------- textures.pak (tools/hdpack/hdpack.cpp has the layout)
++// ---------- textures.pak, or the pack of the disc chosen in the start menu
++// (WiinxTexturePackName, super-climax-heroes-nx); tools/hdpack/hdpack.cpp has
++// the layout
+ 
+ struct PakHeader {
+     char magic[8];
+@@ -215,10 +221,11 @@
+ 
+ // The index, before any texture is asked for: a few hundred KB.
+ void OpenPak() {
+-    const char* path = WIINX_GAME_PATH("textures.pak");
+-    FILE* file = std::fopen(path, "rb");
++    const char* chosen = WiinxTexturePackName != nullptr ? WiinxTexturePackName() : nullptr;
++    const std::string path = std::string(WIINX_GAME_PATH("")) + (chosen != nullptr ? chosen : "textures.pak");
++    FILE* file = std::fopen(path.c_str(), "rb");
+     if (!file) {
+-        Log(std::string("no ") + path);
++        Log("no " + path);
+         return;
+     }
+     PakHeader head{};
+@@ -227,7 +234,7 @@
+     std::fseek(file, 0, SEEK_SET);
+     if (std::fread(&head, sizeof(head), 1, file) != 1 || std::memcmp(head.magic, "SCHTEX01", 8) != 0 ||
+         head.size != length || head.images > 65536 || head.names > 65536) {
+-        Log(std::string(path) + ": not whole (copied only in part?), the game's own textures instead");
++        Log(path + ": not whole (copied only in part?), the game's own textures instead");
+         std::fclose(file);
+         return;
+     }
+@@ -235,7 +242,7 @@
+     std::vector<PakName> names(head.names);
+     if (std::fread(images.data(), sizeof(PakImage), images.size(), file) != images.size() ||
+         std::fread(names.data(), sizeof(PakName), names.size(), file) != names.size()) {
+-        Log(std::string(path) + ": its index could not be read");
++        Log(path + ": its index could not be read");
+         std::fclose(file);
+         return;
+     }

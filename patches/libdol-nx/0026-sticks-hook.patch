@@ -1,0 +1,27 @@
+--- a/src/platform/input/native_input_switch.cpp
++++ b/src/platform/input/native_input_switch.cpp
+@@ -27,6 +27,11 @@
+ // - WiinxPortMenuStickInvert: the right stick's axes to turn round, bit 0 X,
+ //   bit 1 Y (basara2-nx: its camera, the player's way by default).
+ extern "C" uint32_t WiinxPortMenuStickInvert() __attribute__((weak));
++// - WiinxPortSticks: what the sticks are to the game: may move them about
++//   ({x, y} each) and add buttons (super-climax-heroes-nx: the left one is the
++//   D-pad). `single`: one Joy-Con, sideways.
++extern "C" uint64_t WiinxPortSticks(int player, bool single, uint64_t held, int32_t* left, int32_t* right)
++    __attribute__((weak));
+ void SwitchBootLogExternal(const char* text) noexcept;  // (app/main.cpp) boot.log
+ 
+ namespace dol::input {
+@@ -294,6 +299,12 @@
+         if (WiinxPortMenuRemap) {
+             held = WiinxPortMenuRemap(player, held);  // the player's own button layout
+         }
++        if (WiinxPortSticks) {
++            const bool single = slot.state.style == Style::JoyConLeft || slot.state.style == Style::JoyConRight;
++            int32_t l[2] = {left.x, left.y}, r[2] = {right.x, right.y};
++            held = WiinxPortSticks(player, single, held, l, r);
++            left.x = l[0], left.y = l[1], right.x = r[0], right.y = r[1];
++        }
+         slot.state.buttons = buttons_of(held);
+         slot.state.pressed = slot.state.buttons & ~previous;
+         slot.state.axes[AxisLeftX] = static_cast<int16_t>(left.x);

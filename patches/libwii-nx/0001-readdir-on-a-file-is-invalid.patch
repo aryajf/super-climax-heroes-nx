@@ -1,0 +1,17 @@
+diff --git a/src/nand/nand_isfs.cpp b/src/nand/nand_isfs.cpp
+index 3d92284..095333f 100644
+--- a/src/nand/nand_isfs.cpp
++++ b/src/nand/nand_isfs.cpp
+@@ -1499,7 +1499,11 @@ static int32_t HandleIsfsReadDir(uint32_t numIn, uint32_t numOut, uint32_t vecto
+     }
+     const std::filesystem::path hostPath = TranslateNandPath(wiiPath.c_str());
+     if (!IsDirectory(hostPath)) {
+-        return ISFS_ENOENT;
++        // A file is not "not there" but an invalid argument (Dolphin's FS too):
++        // NANDGetType tells files from directories by exactly that, and with
++        // ENOENT a game that asks for its save's type found no save.
++        std::error_code ec;
++        return std::filesystem::exists(hostPath, ec) ? ISFS_EINVAL : ISFS_ENOENT;
+     }
+ 
+     // NAND names are at most 12 characters; longer host names cannot exist on

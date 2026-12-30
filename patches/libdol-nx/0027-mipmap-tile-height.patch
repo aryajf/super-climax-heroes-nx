@@ -1,0 +1,45 @@
+--- a/src/platform/gpu/dk_resources_switch.cpp
++++ b/src/platform/gpu/dk_resources_switch.cpp
+@@ -105,6 +105,30 @@
+ 
+ // ---------- textures
+ 
++namespace {
++// deko3d takes level 0's tile height from one and a half times the image's
++// height, but places the smaller levels as if level 0 had the tile its height
++// alone needs (dk_image.cpp: m_tileH against calcLevelOffset). For an image of 6
++// to 8 rows of blocks the two differ: level 1 starts inside level 0, whose lower
++// half is then the smaller levels and memory nothing wrote (a 32x32 BC7 picture
++// with its mipmaps: a rider's reflection map as green and purple noise,
++// super-climax-heroes-nx testing run 2). Such an image is given the tile its
++// height needs; the others keep deko3d's choice. True when `height` is one.
++bool tile_too_tall(DkImageFormat format, uint32_t height, uint32_t* fitting) {
++  const uint32_t block = format == DkImageFormat_RGBA_BC7_Unorm ? 4 : 1;
++  const uint32_t rows = (height + block - 1) / block;
++  // (as deko3d picks it: the largest of 1 to 16 GOBs, 8 rows each, within that)
++  const uint32_t gobs = (rows + rows / 2 + 7) / 8;
++  uint32_t chosen = 0;
++  while (chosen < 4 && (2u << chosen) <= gobs)
++    ++chosen;
++  *fitting = chosen;
++  while (*fitting != 0 && (8u << (*fitting - 1)) >= rows)
++    --*fitting;
++  return *fitting != chosen;
++}
++} // namespace
++
+ Texture create_texture(DkImageFormat format, uint32_t width, uint32_t height, uint32_t layers, uint32_t mip_levels,
+                        uint32_t samples, uint32_t flags, DkImageType type) {
+   Texture texture;
+@@ -139,6 +163,11 @@
+   }
+   maker.type = type;
+   texture.type = type;
++  if (uint32_t tile = 0; texture.mip_levels > 1 && texture.samples == 1 && type != DkImageType_3D &&
++                         tile_too_tall(format, height, &tile)) {
++    maker.flags |= DkImageFlags_CustomTileSize;
++    maker.tileSize = static_cast<DkTileSize>(tile);
++  }
+   dkImageLayoutInitialize(&layout, &maker);
+   texture.block = memory_block(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)),
+                                DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);

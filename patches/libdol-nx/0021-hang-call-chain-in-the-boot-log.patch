@@ -1,0 +1,53 @@
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -2335,6 +2335,34 @@
+     g_pcSampleCount = 0;
+ }
+ 
++// Where the guest hangs, in the boot log itself: the crash folder has the same
++// and all of memory besides, but a player who copies only the logs leaves it
++// behind (testing run lain_3, a freeze with nothing to read its call chain from).
++// Three looks, half a second apart: the same chain three times is a loop.
++void LogStuckGuest() {
++    for (int look = 0; look < 3; ++look) {
++        if (look != 0) svcSleepThread(500000000);
++        const CpuContext* cpu = TryGetCpuContext();
++        if (cpu == nullptr) cpu = &GetPersistentCpuContext();
++        char line[512];
++        int at = std::snprintf(line, sizeof(line),
++                               "[wd] stuck: lr=0x%08X ctr=0x%08X r1=0x%08X r3=0x%08X r4=0x%08X r30=0x%08X r31=0x%08X f1=%g chain",
++                               cpu->lr, cpu->ctr, cpu->gpr[1], cpu->gpr[3], cpu->gpr[4], cpu->gpr[30], cpu->gpr[31],
++                               cpu->fpr[1].d);
++        try {
++            uint32_t sp = cpu->gpr[1];
++            for (int depth = 0; depth < 14; ++depth) {
++                const uint32_t up = Memory::Read32(sp);
++                if (up <= sp || up - sp > 0x10000u) break;
++                at += std::snprintf(line + at, sizeof(line) - at, " %08X", Memory::Read32(up + 4));
++                sp = up;
++            }
++        } catch (...) {
++        }
++        SwitchBootLogExternal(line);
++    }
++}
++
+ void SwitchWatchdogMain(void*) {
+     const uint64_t watchdogStartMs = armTicksToNs(armGetSystemTick()) / 1000000ull;
+     bool pcSamplerLive = false;
+@@ -2449,6 +2477,7 @@
+             char why[96];
+             std::snprintf(why, sizeof(why), "the guest stayed in 0x%08X for ten seconds", addr);
+             RuntimeCrash::WriteCrashArtifacts("stuck", why, nullptr);
++            LogStuckGuest();
+         }
+         // A game that stops drawing while its threads keep sleeping and waking
+         // (a wait that never completes, not a loop in one function) trips none
+@@ -2462,6 +2491,7 @@
+             ++noFrameDumps;
+             SwitchDumpTraceRing();
+             RuntimeCrash::WriteCrashArtifacts("noframes", "no frame drawn for eight seconds", nullptr);
++            LogStuckGuest();
+         }
+         const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - g_switchBootStart)

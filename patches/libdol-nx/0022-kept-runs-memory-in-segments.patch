@@ -1,0 +1,378 @@
+Kept runs: memory in segments, retired one at a time
+
+The 64 MB the kept runs are in (0013) filled every 35-40 seconds of a battle and
+was then emptied at once: the GPU waited for and some 200,000 entries freed, the
+picture standing still for 0.4 to 1.6 seconds (testing run 52). Now 32 segments
+of 2 MB: the one least drawn from is retired before the free ones run out and
+written again 16 frames later. Runs no longer drawn are forgotten a few buckets
+a frame. tools/tests/kept-runs covers it.
+
+--- a/src/platform/gpu/gx_kept.hpp
++++ b/src/platform/gpu/gx_kept.hpp
+@@ -18,6 +18,14 @@
+ // and every part of an array its indices name) is hashed again each frame it is
+ // drawn in, a kilobyte once however many runs read it. Memory that changed is
+ // read the usual way from that draw on, and only tried again later.
++//
++// The memory is a set of segments written one after the other. Before the free
++// ones run out, the segment least drawn from of late is retired: its runs are
++// forgotten, and it is written again once the GPU is past the frames that may
++// still read it. Nothing is ever emptied at once: that stopped the picture for
++// 0.4 to 1.6 seconds every forty (Sengoku Basara 2 Heroes, testing run 52),
++// waiting for the GPU and freeing 200,000 entries. Runs no longer drawn are
++// forgotten a few buckets a frame, for the same reason.
+ 
+ #include "gx_deferred.hpp"
+ 
+@@ -51,40 +59,67 @@
+     uint32_t bytes = 0;                          // of the list
+   };
+   struct Stats {
+-    uint32_t hits = 0, hitVertices = 0, misses = 0, built = 0, changed = 0, blocks = 0, refused = 0;
++    uint32_t hits = 0, hitVertices = 0, misses = 0, built = 0, changed = 0, blocks = 0, refused = 0, retired = 0;
+   };
+ 
+-  // `memory`: `size` bytes the GPU reads, written by the CPU; nothing in it
+-  // moves or is written over until reset().
+-  void SetMemory(uint8_t* memory, uint32_t size) {
++  // segments free, or on their way to it, at all times: a scene's first
++  // frames may fill one each
++  static constexpr uint32_t kReserve = 8;
++  // frames before a retired segment is written again: more than are ever on
++  // their way through the draw thread and the GPU
++  static constexpr uint32_t kRest = 16;
++
++  // `memory`: `size` bytes the GPU reads, written by the CPU. What find() has
++  // handed out stays as it is for kRest frames after the last of them.
++  void SetMemory(uint8_t* memory, uint32_t size, uint32_t segment = 2u << 20) {
+     mMemory = memory;
+-    mSize = size;
+-    mUsed = 0;
+-  }
+-  uint32_t used() const { return mUsed; }
+-  size_t entries() const { return mEntries.size(); }
+-  // no room was left for a run worth keeping
+-  bool full() const { return mFull; }
+-
+-  // Everything forgotten and the memory written from its start again: only once
+-  // the GPU has drawn all that was handed out.
+-  void reset() {
+-    mEntries.clear();
+-    mBlocks.clear();
+-    mUsed = 0;
+-    mFull = false;
+-  }
+-
+-  // a new frame
+-  void frame() {
++    mSegmentSize = segment;
++    mSegments.assign(size / segment, {});
++    mCurrent = kNone;
++    mBlocks.reserve(1u << 17);
++    mBuckets.assign(kBuckets, nullptr);
++  }
++  uint32_t used() const {
++    uint32_t used = 0;
++    for (const Segment& s : mSegments) {
++      used += s.used;
++    }
++    return used;
++  }
++  size_t entries() const { return mCount; }
++
++  // a new frame; true when memory drawn from before may be written over from
++  // now on: what the GPU still has of it in its caches must go first
++  bool frame() {
+     ++mFrame;
+     ++mCheck;
+     mMade = 0;
+-    if (mFrame % 1024 == 0) {
+-      for (auto it = mEntries.begin(); it != mEntries.end();) {
+-        it = mFrame - it->second->lastFrame > 4096 ? mEntries.erase(it) : std::next(it);
++    if (mFrame % 128 == 0) {
++      ++mEpoch;
++      for (Segment& s : mSegments) {
++        s.before = s.lately;
++        s.lately = 0;
+       }
+     }
++    if (mBuckets.empty()) {
++      return false;
++    }
++    for (uint32_t i = 0; i < 256; ++i) {
++      sweep(mBuckets[mSwept++ & (kBuckets - 1)]);
++    }
++    bool again = false;
++    uint32_t ready = 0;
++    for (Segment& s : mSegments) {
++      if (s.state == Room::Resting && mFrame - s.since >= kRest) {
++        s.state = Room::Free;
++        again = true;
++      }
++      ready += s.state != Room::Filled;
++    }
++    if (ready < std::min<uint32_t>(kReserve, static_cast<uint32_t>(mSegments.size()) / 2)) {
++      retire();  // (one a frame)
++    }
++    return again;
+   }
+   // what was read may have been written since: looked at again before it is used
+   void recheck() { ++mCheck; }
+@@ -98,19 +133,34 @@
+   // The run at `run.at`, when it is kept and still what it was made from; null
+   // when it must be read the usual way.
+   const Mesh* find(const wiinx::gx::DrawRun& run) {
+-    std::unique_ptr<Entry>& slot = mEntries[key_of(run)];
+-    if (!slot) {
+-      slot = std::make_unique<Entry>();
+-      slot->firstFrame = slot->lastFrame = mFrame;
++    if (!mMemory) {
++      return nullptr;
++    }
++    const uint64_t key = key_of(run);
++    Entry*& first = mBuckets[(key ^ key >> 32) & (kBuckets - 1)];
++    Entry* known = first;
++    while (known && known->key != key) {
++      known = known->next;
++    }
++    if (!known) {
++      known = take_entry();
++      known->key = key;
++      known->next = first;
++      known->lastFrame = mFrame;
++      first = known;
+       ++mStats.misses;
+       return nullptr;
+     }
+-    Entry& e = *slot;
++    Entry& e = *known;
+     e.lastFrame = mFrame;
+     if (e.state == State::Kept) {
+       if (unchanged(e)) {
+         ++mStats.hits;
+         mStats.hitVertices += e.mesh.drawn;
++        if (e.epoch != mEpoch) {
++          e.epoch = mEpoch;
++          mSegments[e.segment].lately += e.size;
++        }
+         return &e.mesh;
+       }
+       ++mStats.changed;
+@@ -118,7 +168,7 @@
+       return nullptr;
+     }
+     ++mStats.misses;
+-    if (mFrame < e.notBefore || mFrame == e.triedFrame || !mMemory || mMade >= kPerFrame) {
++    if (mFrame < e.notBefore || mFrame == e.triedFrame || mMade >= kPerFrame) {
+       return nullptr;
+     }
+     // (once seen, in a later frame looked at whole; the same again in one after
+@@ -164,9 +214,12 @@
+   };
+   enum class State : uint8_t { Seen, Surveyed, Kept };
+   struct Entry {
++    uint64_t key = 0;
++    Entry* next = nullptr;  // (in its bucket, or among the free ones)
+     State state = State::Seen;
+     uint8_t changes = 0;
+-    uint32_t firstFrame = 0, lastFrame = 0, triedFrame = 0, notBefore = 0;
++    uint32_t segment = 0, size = 0, epoch = 0;  // where it is kept, and when that was last counted as drawn
++    uint32_t lastFrame = 0, triedFrame = 0, notBefore = 0;
+     uint32_t checked = 0;
+     uint64_t contents = 0, versions = 0;
+     std::vector<Block*> blocks;
+@@ -174,6 +227,106 @@
+     Mesh mesh;
+   };
+ 
++  static constexpr uint32_t kBuckets = 1u << 16, kNone = ~0u;
++  enum class Room : uint8_t { Free, Filled, Resting };
++  struct Segment {
++    Room state = Room::Free;
++    uint32_t used = 0, since = 0;
++    uint32_t lately = 0, before = 0;  // bytes drawn from in these 128 frames, and in the 128 before
++    std::vector<Entry*> runs;
++  };
++
++  Entry* take_entry() {
++    if (!mFree) {
++      constexpr size_t kChunk = 256;
++      mPool.push_back(std::make_unique<Entry[]>(kChunk));
++      for (size_t i = 0; i < kChunk; ++i) {
++        mPool.back()[i].next = mFree;
++        mFree = &mPool.back()[i];
++      }
++    }
++    Entry* e = mFree;
++    mFree = e->next;
++    ++mCount;
++    return e;
++  }
++
++  // a bucket's runs not drawn for four seconds, forgotten (what is kept goes
++  // with its segment)
++  void sweep(Entry*& first) {
++    for (Entry** at = &first; *at;) {
++      Entry* e = *at;
++      if (e->state == State::Kept || mFrame - e->lastFrame <= 240) {
++        at = &e->next;
++        continue;
++      }
++      *at = e->next;
++      *e = Entry{};
++      e->next = mFree;
++      mFree = e;
++      --mCount;
++    }
++  }
++
++  void retire() {
++    uint32_t least = kNone;
++    uint64_t score = ~0ull;
++    for (uint32_t i = 0; i < mSegments.size(); ++i) {
++      const Segment& s = mSegments[i];
++      if (s.state != Room::Filled || i == mCurrent) {
++        continue;
++      }
++      // (as little drawn from: the one filled longer ago)
++      const uint64_t drawn = static_cast<uint64_t>(std::max(s.lately, s.before)) << 32 | (s.since);
++      if (drawn < score) {
++        score = drawn;
++        least = i;
++      }
++    }
++    if (least == kNone || (score >> 32) > mSegmentSize / 4 * 3) {
++      return;  // (all of it drawn all the time: what does not fit is read the usual way)
++    }
++    Segment& s = mSegments[least];
++    for (Entry* e : s.runs) {
++      // (one that changed since may be kept elsewhere, or be another run's by now)
++      if (e->state == State::Kept && e->segment == least) {
++        e->state = State::Seen;
++        std::vector<Block*>().swap(e->blocks);
++        std::vector<Range>().swap(e->ranges);
++      }
++    }
++    s.runs.clear();
++    s.used = s.lately = s.before = 0;
++    s.state = Room::Resting;
++    s.since = mFrame;
++    ++mStats.retired;
++  }
++
++  // `need` bytes to write a run in, or null
++  uint8_t* room_for(uint32_t need, Entry& e) {
++    if (mCurrent == kNone || need > mSegmentSize - mSegments[mCurrent].used) {
++      uint32_t next = kNone;
++      for (uint32_t i = 0; i < mSegments.size() && next == kNone; ++i) {
++        next = mSegments[i].state == Room::Free ? i : kNone;
++      }
++      if (next == kNone) {
++        return nullptr;
++      }
++      mCurrent = next;
++      mSegments[next].state = Room::Filled;
++      mSegments[next].since = mFrame;
++    }
++    Segment& s = mSegments[mCurrent];
++    e.mesh.vertexOffset = mCurrent * mSegmentSize + s.used;
++    e.segment = mCurrent;
++    e.size = need;
++    e.epoch = mEpoch;
++    s.lately += need;
++    s.used = std::min((s.used + need + 127) & ~127u, mSegmentSize);
++    s.runs.push_back(&e);
++    return mMemory + e.mesh.vertexOffset;
++  }
++
+   static uint64_t key_of(const wiinx::gx::DrawRun& run) {
+     uint64_t h = reinterpret_cast<uintptr_t>(run.at) * 0x9E3779B97F4A7C15ull;
+     h ^= run.layout + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+@@ -332,21 +485,17 @@
+       index = mIds[index];
+     }
+     const uint64_t need = static_cast<uint64_t>(unique) * kVertexBytes + mIndices.size() * 4;
+-    if (need > mSize - mUsed) {
+-      mFull = true;
++    if (need > mSegmentSize || !room_for(static_cast<uint32_t>(need), e)) {
+       ++mStats.refused;
+-      e.notBefore = mFrame + 60;
++      e.notBefore = mFrame + (need > mSegmentSize ? 600 : 30);
+       return false;
+     }
+-    e.mesh.vertexOffset = mUsed;
+-    e.mesh.indexOffset = mUsed + unique * static_cast<uint32_t>(kVertexBytes);
++    e.mesh.indexOffset = e.mesh.vertexOffset + unique * static_cast<uint32_t>(kVertexBytes);
+     e.mesh.vertices = unique;
+     e.mesh.indices = static_cast<uint32_t>(mIndices.size());
+     e.mesh.draws = static_cast<uint32_t>(mDraws.size());
+     e.mesh.drawn = mTotal;
+     e.mesh.bytes = mBytes;
+-    mUsed = (mUsed + static_cast<uint32_t>(need) + 127) & ~127u;
+-    mUsed = std::min(mUsed, mSize);
+     mMade += mTotal;
+     // (a chunk at a time through the cache: the memory is not cached)
+     constexpr uint32_t kChunk = 96;
+@@ -385,11 +534,14 @@
+     uint8_t primitive;
+   };
+   uint8_t* mMemory = nullptr;
+-  uint32_t mSize = 0, mUsed = 0;
+-  bool mFull = false;
+-  uint32_t mFrame = 1, mCheck = 1, mMade = 0;
++  uint32_t mSegmentSize = 0, mCurrent = kNone;
++  std::vector<Segment> mSegments;
++  uint32_t mFrame = 1, mCheck = 1, mMade = 0, mEpoch = 1, mSwept = 0;
+   Stats mStats;
+-  std::unordered_map<uint64_t, std::unique_ptr<Entry>> mEntries;
++  std::vector<Entry*> mBuckets;  // the runs known, by key
++  std::vector<std::unique_ptr<Entry[]>> mPool;
++  Entry* mFree = nullptr;
++  size_t mCount = 0;
+   std::unordered_map<uintptr_t, Block> mBlocks;  // (its nodes stay where they are)
+   // the run being looked at
+   std::vector<Strip> mDraws;
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -447,7 +447,7 @@
+   KeptRuns kept;
+   dk::Buffer keptMemory;  // (the backend's: gx_kept_memory, freed as it shuts down)
+   bool keptStarted = false;
+-  uint32_t keptVertexInvalidations = 0, keptDrawDones = 0, keptReset = 0;
++  uint32_t keptVertexInvalidations = 0, keptDrawDones = 0;
+ 
+   // A run of draws in a display list (CommandProcessor::SetRunHook): drawn from
+   // what was kept of it, and the bytes it takes returned; 0 when it is read.
+@@ -493,17 +493,10 @@
+     return mesh->bytes;
+   }
+ 
+-  // between frames, the pipe empty: the kept memory started over once a run
+-  // found no room in it (at most every ten seconds; what is drawn now is back
+-  // within a few frames)
++  // between frames, the pipe empty
+   void kept_frame() {
+-    kept.frame();
+-    if (kept.full() && frameNumber - keptReset > 600) {
+-      keptReset = frameNumber;
+-      dk::submit();
+-      dk::wait_idle();
+-      dk::log("gx-kept: %u KB full of %zu runs: started over", kept.used() / 1024, kept.entries());
+-      kept.reset();
++    if (keptMemory.block && kept.frame()) {
++      // (memory about to be written over: nothing of it left in the GPU's caches)
+       dkCmdBufBarrier(dk::commands(), DkBarrier_Full, DkInvalidateFlags_L2Cache);
+     }
+   }
+@@ -1248,9 +1241,9 @@
+     if (r.keptMemory.block) {
+       const KeptRuns::Stats k = r.kept.take_stats();
+       dk::log("gx-kept: last 60 frames %u runs kept (%u vertices), %u read; %u made, %u changed, %u without room; "
+-              "%u KB looked at; %zu runs known, %u KB",
++              "%u KB looked at; %zu runs known, %u KB, %u segments retired",
+               k.hits, k.hitVertices, k.misses, k.built, k.changed, k.refused, k.blocks, r.kept.entries(),
+-              r.kept.used() / 1024);
++              r.kept.used() / 1024, k.retired);
+     }
+     static uint64_t last = armGetSystemTick();
+     const uint64_t now = armGetSystemTick();

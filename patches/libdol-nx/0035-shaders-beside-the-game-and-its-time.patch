@@ -1,0 +1,299 @@
+--- a/src/platform/gpu/dk.h
++++ b/src/platform/gpu/dk.h
+@@ -181,6 +181,9 @@
+ // GLSL compiled by UAM and loaded, once a run per source; null when it does
+ // not compile (or the build has no UAM). Kept for the program's life.
+ const DkShader* shader(ShaderStage stage, const char* glsl);
++// The same without the wait: a shader that has to be compiled first is, on a
++// thread of its own, and null comes back with `*pending` until it is there.
++const DkShader* shader_soon(ShaderStage stage, const char* glsl, bool* pending);
+ 
+ inline uint32_t align_up(uint32_t value, uint32_t alignment) { return (value + alignment - 1) & ~(alignment - 1); }
+ 
+--- a/src/platform/gpu/dk_gx_renderer_switch.cpp
++++ b/src/platform/gpu/dk_gx_renderer_switch.cpp
+@@ -154,10 +154,36 @@
+ struct ShaderPair {
+   const DkShader* vertex = nullptr;
+   const DkShader* fragment = nullptr;
++  // not asked for yet, or still being compiled: their text
++  mutable std::string vertexGlsl, fragmentGlsl;
++  bool pending() const { return !vertexGlsl.empty(); }
+ };
+ 
+ std::unordered_map<std::string, ShaderPair> g_shaderPairs;
+ 
++// The pair's shaders, if they are to be had. `soon`: one that has to be
++// compiled first is, beside the game, and the pair stays pending meanwhile. A
++// compile takes 20 to 75 ms, and a special move's first use of its effects
++// needs up to six: the game stood still for 145 to 219 ms (testing run 5). An
++// effect that comes in a few frames late is not seen, a missing body would be:
++// `soon` is for what is blended over the scene.
++void settle(const ShaderPair& kept, bool soon) {
++  ShaderPair& pair = const_cast<ShaderPair&>(kept);  // (g_shaderPairs' own)
++  if (soon) {
++    bool vertex = false, fragment = false;
++    pair.vertex = shader_soon(ShaderStage::Vertex, pair.vertexGlsl.c_str(), &vertex);
++    pair.fragment = shader_soon(ShaderStage::Fragment, pair.fragmentGlsl.c_str(), &fragment);
++    if (vertex || fragment) {
++      return;
++    }
++  } else {
++    pair.vertex = shader(ShaderStage::Vertex, pair.vertexGlsl.c_str());
++    pair.fragment = shader(ShaderStage::Fragment, pair.fragmentGlsl.c_str());
++  }
++  pair.vertexGlsl = {};
++  pair.fragmentGlsl = {};
++}
++
+ // The pairs asked for lately, by the configurations' bytes as they are: naming
+ // one by its key built two strings on the heap for most draws, a tenth of the
+ // draw thread's time (testing run 51). Bytes that differ only in padding miss
+@@ -208,11 +234,11 @@
+   }
+   auto [it, inserted] = g_shaderPairs.try_emplace(std::move(key));
+   if (inserted) {
+-    const std::string vertexGlsl = XfVertexGlsl(vertexConfig);
+-    const std::string fragmentGlsl = TevFragmentGlsl(tev, fast_tev());
++    std::string vertexGlsl = XfVertexGlsl(vertexConfig);
++    std::string fragmentGlsl = TevFragmentGlsl(tev, fast_tev());
+     if (!vertexGlsl.empty() && !fragmentGlsl.empty()) {
+-      it->second.vertex = shader(ShaderStage::Vertex, vertexGlsl.c_str());
+-      it->second.fragment = shader(ShaderStage::Fragment, fragmentGlsl.c_str());
++      it->second.vertexGlsl = std::move(vertexGlsl);
++      it->second.fragmentGlsl = std::move(fragmentGlsl);
+     }
+   }
+   return it->second;
+@@ -2060,6 +2086,15 @@
+   if (dirty & State::kDirtyShader) {
+     c.tev = state.Tev();
+     const ShaderPair& pair = shaders_for(state.Vertex(), c.tev);
++    if (pair.pending()) {
++      const PixelState px = state.Pixel();
++      settle(pair, px.blendMode == BlendMode::Blend && !px.depthWrite);
++      if (pair.pending()) {
++        c.pair = nullptr;
++        c.rebindAll = true;  // (what this draw changed is still to be bound)
++        return true;
++      }
++    }
+     if (!pair.vertex || !pair.fragment) {
+       c.pair = nullptr;
+       return false;
+--- a/src/platform/gpu/dk_shader_switch.cpp
++++ b/src/platform/gpu/dk_shader_switch.cpp
+@@ -12,12 +12,18 @@
+ #include "switch_layout.h"
+ 
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <deque>
+ #include <mutex>
++#include <string>
++#include <switch.h>
+ #include <sys/stat.h>
++#include <thread>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ // UAM, from src/uam/uam_compile.cpp when the build has it; this stand-in when it
+@@ -53,7 +59,18 @@
+     // the pack's binaries not loaded yet, by the same key
+     std::unordered_map<uint64_t, std::vector<char>> packed;
+     bool pack_read = false;
++    // shader_soon: what its thread is to compile, and every key it was given
++    struct Job {
++        uint64_t key;
++        ShaderStage stage;
++        std::string glsl;
++    };
++    std::deque<Job> jobs;
++    std::unordered_set<uint64_t> asked;
++    std::condition_variable wake;
++    std::once_flag started;
+ } g_shaders;
++std::mutex g_packFile;  // (append_pack: from the renderer and from shader_soon's thread)
+ 
+ // the pack: a tag, then (key, size, DKSH) entries one after another
+ constexpr char kPackTag[8] = {'W', 'X', 'S', 'H', 'P', 'K', '0', '1'};
+@@ -106,6 +123,7 @@
+ }
+ 
+ void append_pack(uint64_t key, const char* dksh, size_t size) {
++    std::lock_guard<std::mutex> guard(g_packFile);
+     struct stat info;
+     const bool fresh = stat(kPackPath, &info) != 0 || info.st_size == 0;
+     if (fresh) {
+@@ -173,6 +191,61 @@
+     return shader;
+ }
+ 
++// (with the lock) the shader if no compile is needed: loaded, or in a pack
++bool ready(uint64_t key, DkShader** out) {
++    if (const auto it = g_shaders.loaded.find(key); it != g_shaders.loaded.end()) {
++        *out = it->second;
++        return true;
++    }
++    if (!g_shaders.pack_read) {
++        read_pack();
++    }
++    if (const auto it = g_shaders.packed.find(key); it != g_shaders.packed.end()) {
++        DkShader* kept = load(it->second.data(), it->second.size());
++        g_shaders.packed.erase(it);
++        if (kept) {
++            g_shaders.loaded.emplace(key, kept);
++            *out = kept;
++            return true;
++        }
++        // (a binary that would not load is compiled again)
++    }
++    return false;
++}
++
++void compile_loop() {
++    // (under the threads the game runs on: they have the frame to make)
++    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30);
++    std::unique_lock<std::mutex> held(g_shaders.lock);
++    for (;;) {
++        g_shaders.wake.wait(held, [] { return !g_shaders.jobs.empty(); });
++        Shaders::Job job = std::move(g_shaders.jobs.front());
++        g_shaders.jobs.pop_front();
++        if (g_shaders.loaded.count(job.key) != 0) {
++            continue;  // (shader() could not wait for it)
++        }
++        held.unlock();
++        char* dksh = nullptr;
++        size_t size = 0;
++        const auto began = std::chrono::steady_clock::now();
++        const bool made = dol_dk_compile_glsl(job.stage == ShaderStage::Fragment, job.glsl.c_str(), &dksh, &size) != 0;
++        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
++        held.lock();
++        const bool first = g_shaders.loaded.count(job.key) == 0;
++        if (first) {
++            g_shaders.loaded.emplace(job.key, made ? load(dksh, size) : nullptr);
++        }
++        held.unlock();
++        log("shader compiled beside the game: %s, %u ms%s", job.stage == ShaderStage::Fragment ? "fragment" : "vertex",
++            static_cast<unsigned>(ms.count()), made ? "" : ", FAILED");
++        if (made && first) {
++            append_pack(job.key, dksh, size);
++        }
++        std::free(dksh);
++        held.lock();
++    }
++}
++
+ }  // namespace
+ 
+ void shutdown_shaders() {
+@@ -192,24 +265,12 @@
+     const uint64_t key = source_key(stage, glsl);
+     std::lock_guard<std::mutex> guard(g_shaders.lock);
+ 
+-    if (const auto it = g_shaders.loaded.find(key); it != g_shaders.loaded.end()) {
+-        return it->second;
+-    }
+-    if (!g_shaders.pack_read) {
+-        read_pack();
+-    }
+-    if (const auto it = g_shaders.packed.find(key); it != g_shaders.packed.end()) {
+-        DkShader* kept = load(it->second.data(), it->second.size());
+-        g_shaders.packed.erase(it);
+-        if (kept) {
+-            g_shaders.loaded.emplace(key, kept);
+-            return kept;
+-        }
+-        // (a binary that would not load is compiled again below)
++    DkShader* loaded = nullptr;
++    if (ready(key, &loaded)) {
++        return loaded;
+     }
+     char* dksh = nullptr;
+     size_t size = 0;
+-    DkShader* loaded = nullptr;
+     // (a compile is a stall the player sees: the log says when and how long)
+     const auto began = std::chrono::steady_clock::now();
+     if (dol_dk_compile_glsl(stage == ShaderStage::Fragment, glsl, &dksh, &size)) {
+@@ -231,4 +292,19 @@
+     return loaded;
+ }
+ 
++const DkShader* shader_soon(ShaderStage stage, const char* glsl, bool* pending) {
++    const uint64_t key = source_key(stage, glsl);
++    std::unique_lock<std::mutex> guard(g_shaders.lock);
++    DkShader* loaded = nullptr;
++
++    *pending = !ready(key, &loaded);
++    if (*pending && g_shaders.asked.insert(key).second) {
++        g_shaders.jobs.push_back({key, stage, glsl});
++        std::call_once(g_shaders.started, [] { new std::thread(compile_loop); });  // (kept: libnx has no detach)
++        guard.unlock();
++        g_shaders.wake.notify_one();
++    }
++    return loaded;
++}
++
+ }  // namespace dol::dk
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -120,6 +120,9 @@
+   // (game thread; the FIFO counts only grow, written by it alone: a plain
+   // load and store, as the gather pipe writes them a word at a time)
+   std::atomic<uint64_t> fifoBytes{0}, fifoWrites{0}, drawDoneWait{0}, frameWait{0};
++  // the game thread's own processor time (note_game_time): a slow scene's first question
++  std::atomic<uint64_t> gameTicks{0}, gameWorst{0};
++  std::atomic<uint32_t> gameOver{0};
+ } g_timing;
+ 
+ uint64_t ticks_us(uint64_t ticks) { return armTicksToNs(ticks) / 1000; }
+@@ -1423,6 +1426,12 @@
+     const uint64_t bytes = g_timing.fifoBytes.load(std::memory_order_relaxed);
+     const uint64_t writes = g_timing.fifoWrites.load(std::memory_order_relaxed);
+     const uint64_t drawDoneWait = g_timing.drawDoneWait.exchange(0), frameWait = g_timing.frameWait.exchange(0);
++    const uint64_t gameTicks = g_timing.gameTicks.exchange(0), gameWorst = g_timing.gameWorst.exchange(0);
++    if (gameTicks != 0) {
++      dk::log("gx-native: game thread: %llu us of processor time a frame, the longest %llu us, %u of 60 over 16 ms",
++              static_cast<unsigned long long>(ticks_us(gameTicks) / 60), static_cast<unsigned long long>(ticks_us(gameWorst)),
++              g_timing.gameOver.exchange(0));
++    }
+     dk::log("gx-native: present: %llu presents, %llu ms waiting for a screen image, %llu ms for the GPU at frame end",
+             static_cast<unsigned long long>(g_timing.presents),
+             static_cast<unsigned long long>(ticks_us(g_timing.acquire) / 1000),
+@@ -2361,7 +2370,32 @@
+   push(std::move(p));
+ }
+ 
++// (the game thread, at each frame's end) A frame is late when the game's logic,
++// the GPU or the render thread needs more than a retrace; the last two were
++// measured, the first had to be guessed (super-climax-heroes-nx testing run 5).
++static void note_game_time() {
++  static uint64_t before = 0;
++  static uint32_t id = InfoType_ThreadTickCount;
++  uint64_t ticks = 0;
++  if (R_FAILED(svcGetInfo(&ticks, id, CUR_THREAD_HANDLE, TickCountInfo_Total))) {
++    id = InfoType_ThreadTickCountDeprecated;  // (before 13.0.0)
++    return;
++  }
++  const uint64_t took = ticks - before;
++  if (before != 0) {
++    g_timing.gameTicks.fetch_add(took, std::memory_order_relaxed);
++    if (took > g_timing.gameWorst.load(std::memory_order_relaxed)) {
++      g_timing.gameWorst.store(took, std::memory_order_relaxed);
++    }
++    if (ticks_us(took) > 16000) {
++      g_timing.gameOver.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  before = ticks;
++}
++
+ void end_frame(uint32_t xfb) {
++  note_game_time();
+   if (!kThreaded) {
+     present_now(xfb);
+     return;

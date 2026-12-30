@@ -1,0 +1,49 @@
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -931,6 +931,8 @@
+ void SwitchBootSplashRelease() noexcept;
+ #endif
+ 
++uint32_t VI_HLE_DebugPresentCount();
++
+ namespace {
+ 
+ #if defined(__SWITCH__)
+@@ -1206,8 +1208,8 @@
+     }
+ }
+ 
+-// (a game native, weak) true: lines logged after the first minute reach the card
+-// from a thread of their own, twice a second
++// (a game native, weak) true: lines logged once the game shows frames reach the
++// card from a thread of their own, twice a second
+ extern "C" bool WiinxLogInBackground() __attribute__((weak));
+ 
+ std::mutex g_durableMutex;      // the lines waiting
+@@ -1289,16 +1291,20 @@
+                             text.find("fatal") != std::string_view::npos ||
+                             text.find("[wd]") != std::string_view::npos ||
+                             text.find("crash") != std::string_view::npos;
+-        // After the first minute another thread writes the lines: a commit to the
+-        // card takes tens of milliseconds, and it was the game's thread that waited
+-        // for it whenever a button was pressed.
+-        if (!urgent && ms >= 60000 && g_logThreadRunning.load(std::memory_order_acquire) &&
++        // Once the game shows frames another thread writes the lines: a commit to
++        // the card takes tens of milliseconds, and it was the game's thread that
++        // waited for it whenever a button was pressed, and the render thread's each
++        // second for its figures. (Until then every line at once: a boot that dies
++        // early leaves its log. It was the whole first minute, which is where the
++        // opening movie and the first loading screens are.)
++        const bool playing = ms >= 60000 || VI_HLE_DebugPresentCount() >= 8;
++        if (!urgent && playing && g_logThreadRunning.load(std::memory_order_acquire) &&
+             g_durablePending.size() < 256 * 1024) {
+             g_durablePending += line;
+             return;
+         }
+         lock.unlock();
+-        SwitchWriteDurable(line, urgent || ms < 60000, urgent);
++        SwitchWriteDurable(line, urgent || !playing, urgent);
+     } catch (...) {
+     }
+ }

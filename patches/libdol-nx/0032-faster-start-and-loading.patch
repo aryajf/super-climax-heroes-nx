@@ -1,0 +1,330 @@
+--- a/src/accel/sdk/msl/msl.cpp
++++ b/src/accel/sdk/msl/msl.cpp
+@@ -69,12 +69,34 @@
+     h.set_gpr(cpu, 3, dst);
+ }
+ 
++// Strings are read a piece at a time, each piece resolved once: a byte at a time
++// resolved two addresses a byte, and a game that looks its models' parts up by
++// name spent a third of a loading screen there (super-climax-heroes-nx testing
++// run 3). A piece never crosses its own size's boundary, so it is all there or
++// not there at all.
++constexpr u32 kPiece = 64;
++
+ // Walked a page at a time: a string's length is not known before reading it,
+ // so the range cannot be resolved in one go.
+ void strlen_native(Cpu* cpu) {
+     const Host& h = host();
+     GuestAddr p = h.gpr(cpu, 3);
+     u32 length = 0;
++    // (a piece at a time as strcmp does)
++    for (;;) {
++        const u32 piece = kPiece - (p & (kPiece - 1));
++        const u8* bytes = range(p, piece);
++        if (bytes == nullptr) {
++            break;
++        }
++        const void* end = std::memchr(bytes, 0, piece);
++        if (end != nullptr) {
++            h.set_gpr(cpu, 3, length + static_cast<u32>(static_cast<const u8*>(end) - bytes));
++            return;
++        }
++        length += piece;
++        p += piece;
++    }
+     while (const u8* byte = range(p, 1)) {
+         if (*byte == 0) {
+             break;
+@@ -90,6 +112,27 @@
+     GuestAddr a = h.gpr(cpu, 3);
+     GuestAddr b = h.gpr(cpu, 4);
+     for (;;) {
++        const u32 pieceA = kPiece - (a & (kPiece - 1)), pieceB = kPiece - (b & (kPiece - 1));
++        const u32 piece = pieceA < pieceB ? pieceA : pieceB;
++        const u8* left = range(a, piece);
++        const u8* right = range(b, piece);
++        if (left == nullptr || right == nullptr) {
++            break;  // (to the end of what is there, below)
++        }
++        for (u32 i = 0; i < piece; ++i) {
++            if (left[i] != right[i]) {
++                h.set_gpr(cpu, 3, static_cast<u32>(left[i] < right[i] ? -1 : 1));
++                return;
++            }
++            if (left[i] == 0) {
++                h.set_gpr(cpu, 3, 0);
++                return;
++            }
++        }
++        a += piece;
++        b += piece;
++    }
++    for (;;) {
+         const u8* left = range(a, 1);
+         const u8* right = range(b, 1);
+         if (left == nullptr || right == nullptr) {
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -8,6 +8,8 @@
+ #include <switch.h>
+ // Defined in hle/storage/dvd.cpp; global scope so it links.
+ void DVD_HLE_PrescanDisc();
++void DVD_HLE_PrescanDiscBegin(const char* root);
++void DVD_HLE_PrescanDiscEnd();
+ // Defined in hle/storage/nand_fs.cpp.
+ void NAND_HLE_PrepareHostRoot();
+ #include <atomic>
+@@ -103,6 +105,9 @@
+ extern "C" const char* DVDResolveHostPathForTest(const char* dvdPath);
+ bool OS_HLE_InterruptsEnabled() noexcept;
+ 
++#if defined(__SWITCH__)
++bool SwitchDevLoggingEnabled() noexcept;  // (below)
++#endif
+ void WiinxInstallHost();  // app/wiinx_host.cpp
+ 
+ namespace {
+@@ -763,8 +768,17 @@
+     // Written once per process: several fatal paths can fire in sequence
+     // (e.g. an exception followed by the exit-code report) and the snapshots
+     // are large.
++    // (A guest that only stands still gets its registers and call chain; the
++    // 160 MB of its memory only when someone is collecting: a slow start-up was
++    // taken for a hang and written out to the card in the middle of it.)
+     static std::atomic_bool s_memorySnapshotWritten{false};
+-    if (!s_memorySnapshotWritten.exchange(true, std::memory_order_acq_rel)) {
++#if defined(__SWITCH__)
++    const std::string_view why = reason;
++    const bool wanted = (why != "stuck" && why != "noframes") || SwitchDevLoggingEnabled();
++#else
++    const bool wanted = true;
++#endif
++    if (wanted && !s_memorySnapshotWritten.exchange(true, std::memory_order_acq_rel)) {
+         SystemBridge::WriteGuestMemorySnapshot(out, runDirectory / "mem1.bin");
+     }
+ 
+@@ -1315,7 +1329,10 @@
+         // opening movie and the first loading screens are.)
+         const bool playing = ms >= 60000 || VI_HLE_DebugPresentCount() >= 8;
+         g_logPlaying.store(playing, std::memory_order_relaxed);
+-        if (!urgent && playing && g_logThreadRunning.load(std::memory_order_acquire) &&
++        // (And before that too, the thread then writing every tenth of a second
++        // and not twice: the seventy lines of a start-up took 15 to 20 ms each on
++        // the thread that boots - super-climax-heroes-nx testing run 3.)
++        if (!urgent && g_logThreadRunning.load(std::memory_order_acquire) &&
+             g_durablePending.size() < 256 * 1024) {
+             g_durablePending += line;
+             return;
+@@ -1333,9 +1350,10 @@
+ 
+ void SwitchLogThreadMain(void*) {
+     while (g_logThreadRunning.load(std::memory_order_acquire)) {
+-        svcSleepThread(500000000LL);
++        const bool playing = g_logPlaying.load(std::memory_order_relaxed);
++        svcSleepThread(playing ? 500000000LL : 100000000LL);
+         try {
+-            SwitchWriteDurable({}, false, false);
++            SwitchWriteDurable({}, !playing, false);
+         } catch (...) {
+         }
+     }
+@@ -2678,7 +2696,10 @@
+     SwitchNetLogInit();
+     StartSwitchWatchdog();
+     StartSwitchLogThread();
++    // (the disc's file list meanwhile: DVD_HLE_PrescanDisc takes it)
++    DVD_HLE_PrescanDiscBegin(WIINX_GAME_PATH("disc"));
+     if (WiinxBootMenu != nullptr && WiinxBootMenu() != 0) {
++        DVD_HLE_PrescanDiscEnd();
+         SwitchBootLogExternal("[boot] exit chosen in the start menu");
+         return 0;
+     }
+--- a/src/platform/fs/dvd.cpp
++++ b/src/platform/fs/dvd.cpp
+@@ -142,8 +142,14 @@
+ 
+ // Byte-wise copy into guest RAM plus the DMA notification the GX caches need.
+ static void CopyToGuestAsDma(uint32_t dest, const uint8_t* data, size_t size) {
+-    for (size_t i = 0; i < size; ++i) {
+-        Memory::Write8(dest + static_cast<uint32_t>(i), data[i]);
++    // (a byte at a time through the page table, this was a sixth of a loading
++    // screen's stall: super-climax-heroes-nx testing run 3)
++    if (uint8_t* to = Memory::Contains(dest, size) ? Memory::GetPointer(dest, size) : nullptr) {
++        std::memcpy(to, data, size);
++    } else {
++        for (size_t i = 0; i < size; ++i) {
++            Memory::Write8(dest + static_cast<uint32_t>(i), data[i]);
++        }
+     }
+     GxNotifyGuestRamDmaWrite(dest, static_cast<uint32_t>(size));
+ }
+@@ -1097,7 +1103,12 @@
+ // each file's type and then its size, two round trips to the card a file -
+ // 2037 files, nearly five seconds before the game's first frame. False when
+ // the root is not on the card, and the portable walk runs instead.
+-static bool ScanDirectoryFast(const fs::path& root, const std::string& virtualPrefix) {
++// (into `found`, not the index: DVD_HLE_PrescanDiscBegin's thread runs it)
++struct FoundFile {
++    std::string disc, host;
++    uint32_t size;
++};
++static bool ScanDirectoryFast(const fs::path& root, const std::string& virtualPrefix, std::vector<FoundFile>& found) {
+     const std::string rootText = root.string();
+     constexpr std::string_view kDevice = "sdmc:";
+     if (rootText.compare(0, kDevice.size(), kDevice) != 0) {
+@@ -1139,8 +1150,8 @@
+                 if (e.type == FsDirEntryType_Dir) {
+                     pending.emplace_back(childCard, childRelative);
+                 } else {
+-                    RegisterFileEntry(prefix + childRelative, fs::path(std::string(kDevice) + childCard),
+-                                      static_cast<uint32_t>(e.file_size));
++                    found.push_back({prefix + childRelative, std::string(kDevice) + childCard,
++                                     static_cast<uint32_t>(e.file_size)});
+                 }
+             }
+         }
+@@ -1148,6 +1159,36 @@
+     }
+     return true;
+ }
++
++// The listing begun while the start menu is up, on a thread of its own: 1.3 s
++// with a loading bar and nothing else to do it beside, 4.8 s with the HD
++// textures read at the same time (super-climax-heroes-nx testing run 3).
++struct EarlyScan {
++    std::thread thread;
++    std::string root;
++    std::vector<FoundFile> found;
++    bool whole = false;
++};
++static EarlyScan g_earlyScan;
++
++void DVD_HLE_PrescanDiscBegin(const char* root) {
++    if (g_earlyScan.thread.joinable()) {
++        return;
++    }
++    g_earlyScan.root = root;
++    g_earlyScan.thread = std::thread([] {
++        const fs::path from = g_earlyScan.root;
++        g_earlyScan.found.reserve(4096);
++        g_earlyScan.whole = ScanDirectoryFast(from / "files", "/", g_earlyScan.found) &&
++                            ScanDirectoryFast(from / "sys", "/sys/", g_earlyScan.found);
++    });
++}
++
++void DVD_HLE_PrescanDiscEnd() {
++    if (g_earlyScan.thread.joinable()) {
++        g_earlyScan.thread.join();
++    }
++}
+ #endif
+ 
+ void DVD_HLE_PrescanDisc()
+@@ -1161,10 +1202,19 @@
+         return;
+     }
+ #if defined(__SWITCH__)
+-    const bool fast = ScanDirectoryFast(rootPath / "files", "/") && ScanDirectoryFast(rootPath / "sys", "/sys/");
+-    if (!fast) {
+-        g_fileEntries.clear();  // (a partial listing is redone whole by the portable walk)
+-        g_pathToEntry.clear();
++    DVD_HLE_PrescanDiscEnd();
++    std::vector<FoundFile> found;
++    bool fast = g_earlyScan.whole && fs::path(g_earlyScan.root) == rootPath;
++    if (fast) {
++        found = std::move(g_earlyScan.found);
++    } else {
++        fast = ScanDirectoryFast(rootPath / "files", "/", found) && ScanDirectoryFast(rootPath / "sys", "/sys/", found);
++    }
++    if (fast) {
++        for (const FoundFile& file : found) {
++            RegisterFileEntry(file.disc, fs::path(file.host), file.size);
++        }
++    } else {  // (a partial listing is redone whole by the portable walk)
+ #else
+     {
+ #endif
+--- a/src/platform/gpu/custom_textures.h
++++ b/src/platform/gpu/custom_textures.h
+@@ -25,7 +25,9 @@
+ };
+ 
+ // What the settings ask for (render thread, any time): load them at all, and
+-// decode the whole pack at once rather than as textures are met.
++// decode the whole pack at once rather than as textures are met. `prefetch` may
++// go off and on again: the thread pauses between two pictures (while the game
++// itself reads, which the card then does for it alone).
+ void Configure(bool load, bool prefetch);
+ bool Enabled();
+ 
+--- a/src/platform/gpu/custom_textures_switch.cpp
++++ b/src/platform/gpu/custom_textures_switch.cpp
+@@ -343,7 +343,7 @@
+             name = std::move(g_pack.demand.front());
+             g_pack.demand.pop_front();
+             demanded = true;
+-        } else if (g_pack.prefetching && !g_pack.prefetch.empty() && g_pack.bytes < Budget()) {
++        } else if (g_prefetch.load() && g_pack.prefetching && !g_pack.prefetch.empty() && g_pack.bytes < Budget()) {
+             name = std::move(g_pack.prefetch.front());
+             g_pack.prefetch.pop_front();
+         } else {
+--- a/src/platform/system/vi.cpp
++++ b/src/platform/system/vi.cpp
+@@ -361,12 +361,14 @@
+     }
+ }
+ 
++uint32_t ViSpeed();  // (below)
++
+ void EnsureInitializedLocked() {
+     if (g_vi.initialized) {
+         return;
+     }
+     g_vi.initialized = true;
+-    g_vi.retraceInterval = IntervalForFormat(g_vi.tvFormat);
++    g_vi.retraceInterval = IntervalForFormat(g_vi.tvFormat) / ViSpeed();
+     g_vi.lastRetrace = Clock::now();
+     WriteGuestStateLocked();
+ }
+@@ -474,7 +476,7 @@
+             g_vi.viYOrigin = g_vi.pendingViYOrigin;
+             g_vi.xfbWidth = g_vi.pendingXfbWidth;
+             g_vi.xfbHeight = g_vi.pendingXfbHeight;
+-            g_vi.retraceInterval = g_vi.pendingRetraceInterval;
++            g_vi.retraceInterval = g_vi.pendingRetraceInterval / ViSpeed();
+             
+             // Clear flush armed flag
+             g_vi.flushArmed = false;
+@@ -838,6 +840,9 @@
+ bool s_retraceHeld = false;
+ #endif
+ 
++// (WiinxViSpeed) retraces this many times as often as the format has them
++uint32_t s_viSpeed = 1;
++
+ // `mayHold`: asked from a safe point, the game busy making its frame - the
+ // only place a retrace may wait for it (WiinxViHoldRetrace). The idle loop,
+ // the game reading VI (VIGetRetraceCount in a waiting loop) and the rescue
+@@ -925,8 +930,22 @@
+     return advancedAny;
+ }
+ 
++uint32_t ViSpeed() { return s_viSpeed; }
++
+ } // namespace
+ 
++// A game native's: the game run `times` as fast - its retraces come that much
++// closer together - while what it shows is covered (a splash over screens that
++// only wait), and 1 again.
++extern "C" void WiinxViSpeed(uint32_t times) {
++    std::lock_guard<std::mutex> lock(g_viMutex);
++    const uint32_t before = s_viSpeed;
++    s_viSpeed = std::max(times, 1u);
++    if (g_vi.initialized) {
++        g_vi.retraceInterval = g_vi.retraceInterval * before / s_viSpeed;
++    }
++}
++
+ // Force one retrace boundary to pass, whether or not its wall-clock deadline
+ // has arrived, so the guest's retrace callbacks (AsyncDisplay's counters and
+ // friends) run. VI_HLE_PollRetrace below is the time-driven counterpart.

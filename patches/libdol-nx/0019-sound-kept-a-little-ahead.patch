@@ -1,0 +1,195 @@
+diff --git a/src/platform/audio/audio_backend.cpp b/src/platform/audio/audio_backend.cpp
+--- a/src/platform/audio/audio_backend.cpp
++++ b/src/platform/audio/audio_backend.cpp
+@@ -30,7 +30,7 @@
+ // still being played cannot be mistaken for a free one.
+ constexpr uint32_t kSwitchAudioBufferBytes = 0x1000;
+ constexpr uint32_t kSwitchAudioBufferSamples = kSwitchAudioBufferBytes / sizeof(int16_t);
+-// Eight 4 KiB buffers: 512 stereo frames each, about 128 ms at 32 kHz.
++// Eight 4 KiB buffers: 1024 stereo frames each, about 256 ms at 32 kHz.
+ constexpr uint32_t kSwitchAudioBufferCount = 8;
+ constexpr int kSwitchVoiceId = 0;
+ // A buffer that starts after the renderer ran dry (the game fell behind real
+@@ -41,6 +41,28 @@
+ std::atomic<uint64_t> g_audioUnderruns{0};
+ std::atomic<uint64_t> g_audioRingFull{0};
+ 
++// The sound waiting to be played is kept near kLeadBuffers (32 ms each at
++// 32 kHz, the one playing included). The game makes its blocks by its own
++// clock and the renderer plays them by another: 333.2 blocks a second against
++// 333.3 on the consoles in testing_logs/, so what was waiting ran out in less
++// than a minute and the sound broke off, again and again, with the game at full
++// speed. And with nothing waiting, any late frame broke it too. The voice's
++// pitch follows the level, by at most half a percent (a twelfth of a
++// semitone, and it moves over seconds); sound that starts, or starts again
++// after running dry, starts with silence in front for what is not there yet.
++constexpr float kLeadBuffers = 2.0f;
++constexpr float kLeadPitchPerBuffer = 0.0025f;
++constexpr float kLeadPitchMost = 0.005f;
++constexpr uint32_t kLeadSilence = 2;  // buffers
++float s_leadLevel = kLeadBuffers;     // smoothed over about half a second
++std::atomic<uint32_t> g_audioLeadMs{0};
++// blocks converted and not yet handed to the backend (g_output.blocks)
++std::atomic<uint32_t> g_audioPendingBlocks{0};
++// The last frame taken, and whether blocks were dropped after it: the next one
++// taken then begins there and bends to its own course, instead of a click.
++int16_t s_lastFrame[2] = {0, 0};
++bool s_bridge = false;
++
+ // The mempool has to be page-aligned and a whole number of pages; this is both.
+ alignas(0x1000) int16_t s_audioSampleData[kSwitchAudioBufferCount][kSwitchAudioBufferSamples];
+ AudioDriverWaveBuf s_waveBufs[kSwitchAudioBufferCount];
+@@ -339,7 +361,13 @@
+ }
+ 
+ uint32_t AudioBackend::QueueLimitBytesLocked() const {
++#if defined(__SWITCH__)
++    // (the level is steered to kLeadBuffers: this is room for what comes at
++    // once after a late frame)
++    constexpr uint32_t queueMs = 160;
++#else
+     constexpr uint32_t queueMs = 120;
++#endif
+ 
+     const uint64_t bytesPerSecond = static_cast<uint64_t>(m_sampleRate != 0 ? m_sampleRate : 48000) *
+                                     static_cast<uint64_t>(m_channels != 0 ? m_channels : 2) *
+@@ -350,7 +378,7 @@
+ bool AudioBackend::QueueHasCapacityLocked(int incomingBytes) {
+ #if defined(__SWITCH__)
+     const uint32_t maxQueued = QueueLimitBytesLocked();
+-    // 120 ms at 32 kHz stereo is 15,360 bytes - under the ring's 32 KiB, so
++    // 160 ms at 32 kHz stereo is 20,480 bytes - under the ring's 32 KiB, so
+     // this is the backpressure point, and it depends on QueuedBytesLocked()
+     // reading fresh wavebuf states.
+     if (static_cast<uint64_t>(QueuedBytesLocked()) + static_cast<uint64_t>(std::max(incomingBytes, 0)) >
+@@ -436,16 +464,16 @@
+         wave.start_sample_offset = 0;
+         wave.end_sample_offset =
+             static_cast<s32>(m_nxWriteBytes / (sizeof(int16_t) * m_channels));
++        uint32_t inFlight = 0;
+         if (loggedFirstSubmit) {
+             audrvUpdate(&s_audioDriver);
+-            bool inFlight = false;
+             for (uint32_t i = 0; i < kSwitchAudioBufferCount; ++i) {
+                 const AudioDriverWaveBufState state = s_waveBufs[i].state;
+-                inFlight = inFlight || (i != m_nxWriteSlot && (state == AudioDriverWaveBufState_Waiting ||
+-                                                                state == AudioDriverWaveBufState_Queued ||
+-                                                                state == AudioDriverWaveBufState_Playing));
++                inFlight += i != m_nxWriteSlot && (state == AudioDriverWaveBufState_Waiting ||
++                                                   state == AudioDriverWaveBufState_Queued ||
++                                                   state == AudioDriverWaveBufState_Playing);
+             }
+-            if (!inFlight) {
++            if (inFlight == 0) {
+                 g_audioUnderruns.fetch_add(1, std::memory_order_relaxed);
+                 int16_t* data = s_audioSampleData[m_nxWriteSlot];
+                 const uint32_t channels = m_channels != 0 ? m_channels : 2;
+@@ -459,9 +487,41 @@
+                 }
+             }
+         }
++        if (inFlight == 0) {
++            // Nothing is playing: silence first, less what already waits behind
++            // this buffer (the game makes up for a late frame in one go).
++            const uint32_t bytes = g_audioPendingBlocks.load(std::memory_order_relaxed) *
++                                   static_cast<uint32_t>(sampleCount * sizeof(int16_t));
++            const uint32_t behind = std::min(bytes / kSwitchAudioBufferBytes, kLeadSilence);
++            for (uint32_t i = behind; i < kLeadSilence; ++i) {
++                const uint32_t slot = m_nxWriteSlot, after = (slot + 1) % kSwitchAudioBufferCount;
++                std::memcpy(s_audioSampleData[after], s_audioSampleData[slot], kSwitchAudioBufferBytes);
++                std::memset(s_audioSampleData[slot], 0, kSwitchAudioBufferBytes);
++                armDCacheFlush(s_audioSampleData[slot], kSwitchAudioBufferBytes);
++                s_waveBufs[slot].start_sample_offset = 0;
++                s_waveBufs[slot].end_sample_offset =
++                    static_cast<s32>(kSwitchAudioBufferBytes / (sizeof(int16_t) * m_channels));
++                if (!audrvVoiceAddWaveBuf(&s_audioDriver, kSwitchVoiceId, &s_waveBufs[slot])) {
++                    AudioLog("audrvVoiceAddWaveBuf (silence)", 1);
++                    return false;
++                }
++                m_nxWriteSlot = after;
++            }
++            s_leadLevel = kLeadBuffers;
++        } else {
++            s_leadLevel += (static_cast<float>(inFlight) - s_leadLevel) / 16.0f;
++        }
++        audrvVoiceSetPitch(&s_audioDriver, kSwitchVoiceId,
++                           1.0f + std::clamp((s_leadLevel - kLeadBuffers) * kLeadPitchPerBuffer, -kLeadPitchMost, kLeadPitchMost));
++        g_audioLeadMs.store(static_cast<uint32_t>(s_leadLevel * 1000.0f * static_cast<float>(kSwitchAudioBufferBytes) /
++                                                  static_cast<float>(sizeof(int16_t) * m_channels * m_sampleRate)),
++                            std::memory_order_relaxed);
++        AudioDriverWaveBuf& ready = s_waveBufs[m_nxWriteSlot];  // (wave, or a later one with silence in front)
++        ready.start_sample_offset = 0;
++        ready.end_sample_offset = static_cast<s32>(m_nxWriteBytes / (sizeof(int16_t) * m_channels));
+         armDCacheFlush(s_audioSampleData[m_nxWriteSlot], m_nxWriteBytes);
+ 
+-        if (!audrvVoiceAddWaveBuf(&s_audioDriver, kSwitchVoiceId, &wave)) {
++        if (!audrvVoiceAddWaveBuf(&s_audioDriver, kSwitchVoiceId, &ready)) {
+             AudioLog("audrvVoiceAddWaveBuf", 1);
+             return false;
+         }
+@@ -524,14 +584,15 @@
+         return;
+     }
+     g_audioLastReport.store(now, std::memory_order_relaxed);
+-    char line[192];
+-    std::snprintf(line, sizeof(line), "[audio] pushes=%llu samples=%llu dropped=%llu ring-full=%llu underruns=%llu peak=%d",
++    char line[224];
++    std::snprintf(line, sizeof(line), "[audio] pushes=%llu samples=%llu dropped=%llu ring-full=%llu underruns=%llu peak=%d lead=%ums",
+                   static_cast<unsigned long long>(g_audioPushes.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_audioSamples.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_audioDropped.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_audioRingFull.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_audioUnderruns.load(std::memory_order_relaxed)),
+-                  static_cast<int>(g_audioPeak.exchange(0, std::memory_order_relaxed)));
++                  static_cast<int>(g_audioPeak.exchange(0, std::memory_order_relaxed)),
++                  g_audioLeadMs.load(std::memory_order_relaxed));
+     SwitchBootLogExternal(line);
+ }
+ }  // namespace
+@@ -564,6 +625,7 @@
+             g_output.wake.wait(lock, [] { return !g_output.blocks.empty(); });
+             block = std::move(g_output.blocks.front());
+             g_output.blocks.pop_front();
++            g_audioPendingBlocks.store(static_cast<uint32_t>(g_output.blocks.size()), std::memory_order_relaxed);
+         }
+         AudioBackend::Instance().SubmitConverted(block.data(), block.size());
+         std::lock_guard<std::mutex> lock(g_output.mutex);
+@@ -580,9 +642,29 @@
+     const int lenBytes = static_cast<int>(sampleCount * sizeof(int16_t));
+     if (!QueueHasCapacityLocked(lenBytes)) {
+         g_audioDropped.fetch_add(1, std::memory_order_relaxed);
++        s_bridge = true;
+         return;
+     }
+-    AppendSamplesLocked(samples, sampleCount);
++    if (sampleCount < 2) {
++        return;
++    }
++    if (s_bridge) {
++        s_bridge = false;
++        std::vector<int16_t> bent(samples, samples + sampleCount);
++        const size_t frames = std::min<size_t>(kUnderrunFadeFrames, sampleCount / 2);
++        const int32_t step[2] = {s_lastFrame[0] - bent[0], s_lastFrame[1] - bent[1]};
++        for (size_t frame = 0; frame < frames; ++frame) {
++            for (size_t c = 0; c < 2; ++c) {
++                const int32_t value = bent[frame * 2 + c] + step[c] * static_cast<int32_t>(frames - frame) / static_cast<int32_t>(frames);
++                bent[frame * 2 + c] = static_cast<int16_t>(std::clamp<int32_t>(value, -32768, 32767));
++            }
++        }
++        AppendSamplesLocked(bent.data(), sampleCount);
++    } else {
++        AppendSamplesLocked(samples, sampleCount);
++    }
++    s_lastFrame[0] = samples[sampleCount - 2];
++    s_lastFrame[1] = samples[sampleCount - 1];
+ }
+ #endif
+ #endif
+@@ -649,6 +731,7 @@
+         }
+         block.assign(m_convertBuffer.begin(), m_convertBuffer.begin() + static_cast<std::ptrdiff_t>(lenSamples));
+         g_output.blocks.push_back(std::move(block));
++        g_audioPendingBlocks.store(static_cast<uint32_t>(g_output.blocks.size()), std::memory_order_relaxed);
+     }
+     std::call_once(g_output.started, [] { new std::thread(OutputLoop); });  // (libnx has no detach)
+     g_output.wake.notify_one();

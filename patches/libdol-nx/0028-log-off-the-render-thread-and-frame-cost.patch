@@ -1,0 +1,185 @@
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -1215,6 +1215,7 @@
+ std::mutex g_durableMutex;      // the lines waiting
+ std::string g_durablePending;
+ std::atomic<bool> g_logThreadRunning{false};
++std::atomic<bool> g_logPlaying{false};  // the lines go to that thread now
+ 
+ // The lines waiting and then `line`, into the file.
+ void SwitchWriteDurable(std::string_view line, bool flush, bool sync) {
+@@ -1298,6 +1299,7 @@
+         // early leaves its log. It was the whole first minute, which is where the
+         // opening movie and the first loading screens are.)
+         const bool playing = ms >= 60000 || VI_HLE_DebugPresentCount() >= 8;
++        g_logPlaying.store(playing, std::memory_order_relaxed);
+         if (!urgent && playing && g_logThreadRunning.load(std::memory_order_acquire) &&
+             g_durablePending.size() < 256 * 1024) {
+             g_durablePending += line;
+@@ -1793,6 +1795,10 @@
+ // sdmc:/wii-nx/config/loghost.txt points the UDP log at a listener.
+ bool SwitchDevLoggingEnabled() noexcept { return g_netLogSocket >= 0; }
+ 
++bool SwitchLogsInBackground() noexcept {
++    return g_logPlaying.load(std::memory_order_relaxed) && g_logThreadRunning.load(std::memory_order_acquire);
++}
++
+ void SwitchBootLogExternal(const char* text) noexcept {
+     if (text != nullptr) {
+         SwitchDurableLog(text);
+--- a/src/platform/gpu/dk.h
++++ b/src/platform/gpu/dk.h
+@@ -211,6 +211,9 @@
+ void gpu_mark(GpuKind kind);
+ // per kind, in ns, since the last call; and the frames that was
+ uint32_t gpu_times(uint64_t (&ns)[GpuKinds]);
++// the GPU's time on the last frame it has finished, in us (scene, copies and
++// screen pass together; 0: none measured since the last call)
++uint32_t gpu_last_frame_us();
+ // A batch in parts, one GPU draw each, all with the one state: its own indices
+ // `first` .. `first` + `indexCount`, or (indices set) vertices and 32-bit
+ // indices that already lie in the GPU's memory.
+--- a/src/platform/gpu/dk_device_switch.cpp
++++ b/src/platform/gpu/dk_device_switch.cpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ void SwitchBootLogExternal(const char* text) noexcept;
++bool SwitchLogsInBackground() noexcept;  // (app/main.cpp) boot.log is written by a thread of its own by now
+ 
+ namespace dol::dk {
+ namespace {
+@@ -118,7 +119,12 @@
+   va_start(arguments, format);
+   std::vsnprintf(line, sizeof(line), format, arguments);
+   va_end(arguments);
+-  std::fprintf(stderr, "[deko3d] %s\n", line);
++  // (stderr is console.log, written to the card line by line by whoever logs:
++  // the render thread's dozen lines each second cost it 13 to 22 ms, a frame or
++  // two, every second of a fight - super-climax-heroes-nx testing run 2. With a
++  // thread of its own writing boot.log, the lines go there alone.)
++  if (!SwitchLogsInBackground())
++    std::fprintf(stderr, "[deko3d] %s\n", line);
+   // and in boot.log, which a crash folder keeps when console.log is not
+   // written: the renderer's per-second counts are what a failed run is read by
+   char tagged[528];
+--- a/src/platform/gpu/dk_gx_renderer_switch.cpp
++++ b/src/platform/gpu/dk_gx_renderer_switch.cpp
+@@ -798,6 +798,7 @@
+ GpuFrame g_gpuFrames[kGpuFrames];
+ uint64_t g_gpuNs[GpuKinds];
+ uint32_t g_gpuCounted = 0;
++uint32_t g_gpuFrameUs = 0;
+ }  // namespace
+ 
+ void gpu_mark(GpuKind kind) {
+@@ -821,6 +822,8 @@
+   return std::exchange(g_gpuCounted, 0u);
+ }
+ 
++uint32_t gpu_last_frame_us() { return std::exchange(g_gpuFrameUs, 0u); }
++
+ // (just after a present: its frame_end waited for the frame whose staging
+ // memory comes round again now, so its stamps are written and not yet reused)
+ void gpu_collect() {
+@@ -829,13 +832,18 @@
+     return;
+   }
+   const auto* stamps = static_cast<const uint64_t*>(f.at.cpu());  // (value, time)
++  uint64_t frame = 0;
+   for (uint32_t i = 0; i + 1 < f.count; ++i) {
+     const uint64_t a = stamps[i * 2 + 1], b = stamps[i * 2 + 3];
+     if (b > a) {
+-      g_gpuNs[f.kind[i]] += dkTimestampToNs(b - a);
++      const uint64_t ns = dkTimestampToNs(b - a);
++      g_gpuNs[f.kind[i]] += ns;
++      frame += ns;
+     }
+   }
+   ++g_gpuCounted;
++  // (over a second: stamps that are not a time)
++  g_gpuFrameUs = frame < 1000000000ull ? static_cast<uint32_t>(frame / 1000) : 0u;
+   f.at = {};
+ }
+ 
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -78,6 +78,11 @@
+                                           uint32_t screenHeight) __attribute__((weak));
+ extern "C" void WiinxPortMenuPresented(uint32_t fps, uint32_t slowestUs) __attribute__((weak));
+ extern "C" void WiinxPortMenuRenderStats(const WiinxRenderStats* stats) __attribute__((weak));
++// - WiinxPortMenuFrameCost: each frame of the game's as it is presented: what
++//   the GPU took for the last one it finished (0 when not measured) and the
++//   render thread for this one, in us. For a dynamic resolution that answers
++//   within a few frames instead of a second.
++extern "C" void WiinxPortMenuFrameCost(uint32_t gpuUs, uint32_t renderUs) __attribute__((weak));
+ // - WiinxPortMenuGxTraceRequested: true (once) to write logs/gx_trace_<frame>.txt
+ //   for the next frame, as graphics.gx_trace does every 300th.
+ // - WiinxPortMenuScreenshotRequested / WiinxPortMenuScreenshotTaken: the
+@@ -744,6 +749,58 @@
+ 
+ void present_now(uint32_t address);  // (below)
+ 
++namespace {
++// Frames that came late, and what held them up: a second's totals say that two
++// were lost, not why (super-climax-heroes-nx testing run 2, where it was the log
++// itself). A present more than one and a half retraces after the one before is
++// late: the GPU's if its last frame took over a retrace, else the render
++// thread's if this one did, else the game's.
++struct Late {
++  uint64_t last = 0;
++  uint32_t frames = 0, late = 0, gpu = 0, render = 0;
++  uint32_t worstUs = 0, worstGpuUs = 0, worstRenderUs = 0;
++} g_late;
++
++void note_present(Renderer& r, uint32_t address) {
++  const uint64_t now = armGetSystemTick();
++  const uint32_t gpuUs = dk::gpu_last_frame_us();
++  if (address == 0) {  // (an idle present, the splash's: not a frame of the game's)
++    g_late.last = 0;
++    return;
++  }
++  const uint32_t renderUs = static_cast<uint32_t>(ticks_us(r.frameBusy));
++  if (WiinxPortMenuFrameCost) {
++    WiinxPortMenuFrameCost(gpuUs, renderUs);
++  }
++  if (g_late.last != 0) {
++    const uint32_t us = static_cast<uint32_t>(std::min<uint64_t>(ticks_us(now - g_late.last), 0xFFFFFFFFu));
++    ++g_late.frames;
++    if (us > 25000) {
++      ++g_late.late;
++      const bool gpu = gpuUs > 16000, render = !gpu && renderUs > 15000;
++      g_late.gpu += gpu;
++      g_late.render += render;
++      if (us > g_late.worstUs) {
++        g_late.worstUs = us;
++        g_late.worstGpuUs = gpuUs;
++        g_late.worstRenderUs = renderUs;
++      }
++    }
++  }
++  g_late.last = now;
++  if (g_late.frames >= 60) {
++    if (g_late.late != 0) {
++      dk::log("gx-late: %u of %u frames late: %u the GPU's, %u the render thread's, %u the game's; the longest %u ms "
++              "(GPU %u us, render thread %u us)",
++              g_late.late, g_late.frames, g_late.gpu, g_late.render, g_late.late - g_late.gpu - g_late.render,
++              g_late.worstUs / 1000, g_late.worstGpuUs, g_late.worstRenderUs);
++    }
++    g_late = Late{};
++    g_late.last = now;
++  }
++}
++}  // namespace
++
+ bool initialize() {
+   static const bool up = [] {
+     if (!dk::initialize()) {
+@@ -1433,6 +1490,7 @@
+     dk::present();
+     dk::gx_frame_done();
+   }
++  note_present(r, address);
+   r.screen = nullptr;
+   if (reopenEfb) {
+     reopen(r, false);

@@ -1,0 +1,254 @@
+--- a/include/wiinx/format/gx/pixel.hpp
++++ b/include/wiinx/format/gx/pixel.hpp
+@@ -48,6 +48,9 @@
+     // RGBA6_Z24 does). Without it, GX reads destination alpha as full and
+     // copies come out opaque.
+     bool efbAlpha = false;
++    // The alpha written is GXSetDstAlpha's constant, and there is an alpha to
++    // write: the shader then hands blending the TEV's alpha as a second output.
++    bool dstAlpha = false;
+ };
+ 
+ }  // namespace wiinx::gx
+--- a/include/wiinx/format/gx/state.hpp
++++ b/include/wiinx/format/gx/state.hpp
+@@ -194,7 +194,7 @@
+     void XfUniforms(std::vector<std::uint8_t>& out) const;
+ 
+     static constexpr std::size_t kTevBlockSize = 256;  // + the indirect matrices, 6 ivec4
+-    static constexpr std::size_t kXfBlockSize = 3184;
++    static constexpr std::size_t kXfBlockSize = 3232;
+ 
+   private:
+     TevConfig mTev;
+@@ -213,7 +213,11 @@
+     std::array<std::array<float, 4>, 30> mTexRows{};
+     std::array<std::array<float, 4>, 60> mPostRows{};
+     std::array<std::array<float, 4>, 4> mProj{};
++    // Rows 60 to 63 of the matrix memory: GX_IDENTITY, which GXInit loads.
++    std::array<std::array<float, 4>, 4> mLastRows{{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}, {}}};
+     std::uint32_t mCurrentPosRow = 0;
++    std::uint32_t UpdateDstAlpha();
++    bool mDstAlphaOn = false;  // GXSetDstAlpha as last set, whether or not it can matter
+     std::array<std::uint8_t, 21> mVtxDesc{};
+     std::array<std::uint32_t, 256> mBpRegs{};
+     std::uint32_t mBpMask = 0x00FFFFFF;
+--- a/src/format/gx/state.cpp
++++ b/src/format/gx/state.cpp
+@@ -403,7 +403,9 @@
+ void State::SetCurrentMtx(std::uint32_t id) {
+     ++mGeneration;
+     mDirty |= kDirtyAll;
+-    if (id + 3 <= mPosRows.size()) {
++    // (any three of the 64 rows: a 2D game draws with GXSetCurrentMtx(GX_IDENTITY),
++    // row 60, which is not one of GXLoadPosMtxImm's ten)
++    if (id + 3 <= 64) {
+         mCurrentPosRow = id;
+     }
+ }
+@@ -557,6 +559,19 @@
+     return true;
+ }
+ 
++// GXSetDstAlpha replaces only what is written to the EFB's alpha: with alpha
++// writes off, or an EFB without alpha, it does nothing (Dolphin's rule too). The
++// shader did it regardless, and blending took the constant for the source's
++// alpha: a game that leaves it on at 0 drew all its 2D invisible.
++std::uint32_t State::UpdateDstAlpha() {
++    const bool used = mDstAlphaOn && mPixel.alphaWrite && mPixel.efbAlpha;
++    if (used == mTev.dstAlpha) {
++        return 0;
++    }
++    mTev.dstAlpha = mPixel.dstAlpha = used;
++    return kDirtyShader | kDirtyPixel;
++}
++
+ void State::ApplyBP(std::uint32_t value) {
+     ++mGeneration;
+     mBpWritten[(value >> 24) / 64] |= 1ull << ((value >> 24) % 64);
+@@ -669,6 +684,7 @@
+         break;
+     case 0x43:  // PE control: the EFB's pixel format (1 = RGBA6_Z24, the one with alpha)
+         mPixel.efbAlpha = Bits(v, 3, 0) == 1;
++        dirtyScope.bits |= UpdateDstAlpha();
+         ++mPeControlWrites;
+         break;
+     case 0x41: {  // blend mode
+@@ -677,6 +693,7 @@
+                      static_cast<std::uint8_t>(Bits(v, 4, 12)));
+         SetColorUpdate(Bits(v, 1, 3) != 0);
+         SetAlphaUpdate(Bits(v, 1, 4) != 0);
++        dirtyScope.bits |= UpdateDstAlpha();
+         break;
+     }
+     // fog: A (0xEE) and C (0xF1) in GX's partial float - sign, 8-bit exponent,
+@@ -694,7 +711,8 @@
+         break;
+     case 0x42:  // destination alpha: the value, and whether it replaces the TEV's
+         mFogColor[3] = Bits(v, 8, 0) / 255.0f;
+-        mTev.dstAlpha = Bits(v, 1, 8) != 0;
++        mDstAlphaOn = Bits(v, 1, 8) != 0;
++        dirtyScope.bits |= UpdateDstAlpha();
+         break;
+     case 0xF3:  // alpha compare
+         SetAlphaCompare(static_cast<std::uint8_t>(Bits(v, 3, 16)), static_cast<std::uint8_t>(Bits(v, 8, 0)),
+@@ -725,6 +743,8 @@
+                 mPosRows[row][col] = f;
+             } else if (row < 60) {
+                 mTexRows[row - 30][col] = f;
++            } else {
++                mLastRows[row - 60][col] = f;
+             }
+         } else if (a >= 0x400 && a < 0x460) {
+             // normal matrices: rows of three
+@@ -997,8 +1017,14 @@
+         Put(out, base + 48, cosAtt, 4);
+         Put(out, base + 64, distAtt, 4);
+     }
+-    const std::int32_t index[4] = {static_cast<std::int32_t>(mCurrentPosRow), 0, 0, 0};
++    // the current matrix, whichever part of the memory it is in; its index is
++    // what the normal matrix is found by (30 rows of those here)
++    const std::int32_t index[4] = {static_cast<std::int32_t>(mCurrentPosRow < 28 ? mCurrentPosRow : 0), 0, 0, 0};
+     std::memcpy(out.data() + 3168, index, sizeof(index));
++    for (std::uint32_t r = 0; r < 3; ++r) {
++        const std::uint32_t row = mCurrentPosRow + r;
++        PutRows(out, 3184 + r * 16, row < 30 ? &mPosRows[row] : row < 60 ? &mTexRows[row - 30] : &mLastRows[row - 60], 1);
++    }
+ }
+ 
+ }  // namespace wiinx::gx
+--- a/src/format/gx/tev.cpp
++++ b/src/format/gx/tev.cpp
+@@ -358,6 +358,9 @@
+             return {};
+         }
+         std::string s(kPrelude);
++        if (config.dstAlpha) {
++            s += "layout (location = 0, index = 1) out vec4 outBlend;\n";  // what blending takes for the alpha
++        }
+         for (unsigned n = 0; n < config.texCoordCount; ++n) {
+             s += "layout (location = " + Num(2 + n) + ") in vec3 vTexCoord" + Num(n) + ";\n";
+         }
+@@ -434,7 +437,7 @@
+         s += "\n    outColor = clamp(prev, 0.0, 1.0);\n";
+         if (config.dstAlpha) {
+             // (after the alpha test, which tested the TEV's alpha)
+-            s += "    outColor.a = tev.fogColor.w;\n";
++            s += "    outBlend = vec4(outColor.a);\n    outColor.a = tev.fogColor.w;\n";
+         }
+         s += "}\n";
+         return ok ? s : std::string();
+@@ -779,6 +782,9 @@
+ layout (location = 1) in vec4 vColor1;
+ layout (location = 0) out vec4 outColor;
+ )";
++        if (config.dstAlpha) {
++            s += "layout (location = 0, index = 1) out vec4 outBlend;\n";  // what blending takes for the alpha
++        }
+         const bool passes = AlwaysPasses(config);
+         if (!passes) {  // (a shader without a test reads as it did: its cached binary still counts)
+             s.insert(s.find("} tev;"), "    vec4 alphaRef;   // (x, y: the alpha test's two references)\n");
+@@ -865,7 +871,7 @@
+         s += Generator::Fog(config, "pixel.rgb");
+         s += "    outColor = pixel;\n";
+         if (config.dstAlpha) {
+-            s += "    outColor.a = tev.fogColor.w;\n";
++            s += "    outBlend = vec4(outColor.a);\n    outColor.a = tev.fogColor.w;\n";
+         }
+         s += "}\n";
+         return ok ? s : std::string();
+--- a/src/format/gx/vertex.cpp
++++ b/src/format/gx/vertex.cpp
+@@ -29,6 +29,7 @@
+     vec4 chanMat[2];
+     XfLight lights[8];
+     ivec4 posMtxIndex;
++    vec4 currentMtx[3];
+ } xf;
+ 
+ layout (location = 0) in vec3 aPosition;
+@@ -228,7 +229,10 @@
+         }
+         s += "\nvoid main() {\n";
+         s += config.indexedPosMtx ? "    int row = int(aPosMtxIndex);\n" : "    int row = xf.posMtxIndex.x;\n";
+-        s += "    vec3 mvPosition = xf_rows(row, vec4(aPosition, 1.0));\n";
++        s += config.indexedPosMtx ? "    vec3 mvPosition = xf_rows(row, vec4(aPosition, 1.0));\n"
++                                  : "    vec4 position = vec4(aPosition, 1.0);\n"
++                                    "    vec3 mvPosition = vec3(dot(xf.currentMtx[0], position), dot(xf.currentMtx[1], position),"
++                                    " dot(xf.currentMtx[2], position));\n";
+         if (config.hasNormal) {
+             s += "    vec3 mvNormal = normalize(vec3(dot(xf.nrmMtx[row].xyz, aNormal), dot(xf.nrmMtx[row + 1].xyz, aNormal),"
+                  " dot(xf.nrmMtx[row + 2].xyz, aNormal)));\n";
+--- a/tests/gx_state_check.cpp
++++ b/tests/gx_state_check.cpp
+@@ -283,6 +283,11 @@
+         Check("reverse exp2, orthographic", state.Tev().fogType == 15);
+         Check("the orthographic fog shader compiles", Compiles(TevFragmentGlsl(state.Tev()), "frag", "fog_ortho"));
+         bp(0x42, 0x80u | 1u << 8);
++        Check("destination alpha does nothing in an EFB without alpha", !state.Tev().dstAlpha);
++        bp(0x43, 1);
++        bp(0x41, 1u << 3);
++        Check("nor with alpha writes off", !state.Tev().dstAlpha && !state.Pixel().dstAlpha);
++        bp(0x41, 1u << 3 | 1u << 4);
+         Check("destination alpha: the constant, rides in fogColor.w", state.Tev().dstAlpha &&
+                                                                          Near(FloatAt(state.TevUniforms(), 140), 128 / 255.0f));
+         Check("it survives a fog colour write", (bp(0xF2, 0), Near(FloatAt(state.TevUniforms(), 140), 128 / 255.0f)));
+--- a/src/platform/gpu/dk_gx_renderer_switch.cpp
++++ b/src/platform/gpu/dk_gx_renderer_switch.cpp
+@@ -1698,7 +1698,7 @@
+     float mv[3] = {};
+     if (row >= 0 && row + 2 < 30) {
+       for (int r = 0; r < 3; ++r) {
+-        const float* m = row4(static_cast<size_t>(row + r) * 16);
++        const float* m = row4(indexed ? static_cast<size_t>(row + r) * 16 : 3184 + static_cast<size_t>(r) * 16);
+         mv[r] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3];
+       }
+     }
+@@ -1718,7 +1718,7 @@
+   return a.blendMode == b.blendMode && a.srcFactor == b.srcFactor && a.dstFactor == b.dstFactor &&
+          a.logicOp == b.logicOp && a.depthTest == b.depthTest && a.depthCompare == b.depthCompare &&
+          a.depthWrite == b.depthWrite && a.cull == b.cull && a.colorWrite == b.colorWrite &&
+-         a.alphaWrite == b.alphaWrite && a.efbAlpha == b.efbAlpha;
++         a.alphaWrite == b.alphaWrite && a.efbAlpha == b.efbAlpha && a.dstAlpha == b.dstAlpha;
+ }
+ 
+ bool same_map(const TexMap& a, const TexMap& b) {
+--- a/src/platform/gpu/dk_gx_state_switch.cpp
++++ b/src/platform/gpu/dk_gx_state_switch.cpp
+@@ -71,6 +71,19 @@
+     out.blend.srcColorBlendFactor = out.blend.srcAlphaBlendFactor = source_factor(full_alpha(state, state.srcFactor));
+     out.blend.dstColorBlendFactor = out.blend.dstAlphaBlendFactor =
+         destination_factor(full_alpha(state, state.dstFactor));
++    if (state.dstAlpha) {
++      // the colours blend by the TEV's alpha, the shader's second output; the
++      // alpha written is the constant
++      const auto second = [](DkBlendFactor factor) {
++        return factor == DkBlendFactor_SrcAlpha      ? DkBlendFactor_Src1Alpha
++                 : factor == DkBlendFactor_InvSrcAlpha ? DkBlendFactor_InvSrc1Alpha
++                                                       : factor;
++      };
++      out.blend.srcColorBlendFactor = second(out.blend.srcColorBlendFactor);
++      out.blend.dstColorBlendFactor = second(out.blend.dstColorBlendFactor);
++      out.blend.srcAlphaBlendFactor = DkBlendFactor_One;
++      out.blend.dstAlphaBlendFactor = DkBlendFactor_Zero;
++    }
+     break;
+   case BlendMode::Subtract:
+     dkColorStateSetBlendEnable(&out.color, 0, true);
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -544,11 +544,12 @@
+       std::fprintf(trace, "  v%u pos %.3f %.3f %.3f colour %.3f %.3f %.3f %.3f uv %.4f %.4f mtx %.0f", i, v[0], v[1], v[2], v[6],
+                    v[7], v[8], v[9], v[14], v[15], v[30]);
+       const int32_t row = indexed ? static_cast<int32_t>(v[30]) : current;
+-      if (row >= 0 && row + 2 < 30 && xf.size() >= static_cast<size_t>(row + 3) * 16) {
++      const size_t at = indexed ? static_cast<size_t>(row) * 16 : 3184;  // (the current matrix: rows of its own)
++      if (row >= 0 && row + 2 < 30 && xf.size() >= at + 48) {
+         float view[3];
+         for (int k = 0; k < 3; ++k) {
+           float m[4];
+-          std::memcpy(m, xf.data() + static_cast<size_t>(row + k) * 16, sizeof(m));
++          std::memcpy(m, xf.data() + at + static_cast<size_t>(k) * 16, sizeof(m));
+           view[k] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3];
+         }
+         std::fprintf(trace, " -> view %.2f %.2f %.2f (row %d)", view[0], view[1], view[2], row);

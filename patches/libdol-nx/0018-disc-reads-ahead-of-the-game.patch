@@ -1,0 +1,323 @@
+diff --git a/src/platform/fs/dvd.cpp b/src/platform/fs/dvd.cpp
+--- a/src/platform/fs/dvd.cpp
++++ b/src/platform/fs/dvd.cpp
+@@ -1,6 +1,7 @@
+ ﻿#include "hle_stubs.h"
+ #include "isa/big_endian.h"
+ #include "hle/dvd_contract.h"
++#include "hle/dvd_readahead.h"
+ #include "hle/runtime_parse_helpers.h"
+ #include "memory.h"
+ #include "guest_globals.h"
+@@ -17,6 +18,7 @@
+ #include "../os/os_internal.h"
+ #include "runtime_product.h"
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <atomic>
+@@ -416,6 +418,63 @@
+     g_dvdWorker.wake.notify_one();
+ }
+ 
++// A read on the calling thread, with the next block of what is read in order
++// fetched beforehand (hle/dvd_readahead.h). The absolute reads - the game's
++// movies and music - opened, measured and closed the file for each block, and
++// the game's thread stood still for the card. Every ten seconds the log says
++// how long it waited, if that was 20 ms or more, and for which read longest.
++bool HostRead(const std::filesystem::path& path, uint64_t offset, uint32_t length,
++              std::vector<uint8_t>& destination, DvdReadContract::HostReadFailure& failure) {
++    // (never destroyed: its thread may be reading as the program ends)
++    static DvdReadAhead::Reader& reader = *new DvdReadAhead::Reader([] {
++#if defined(__SWITCH__)
++        SwitchPinCurrentThread(1);
++#endif
++    });
++    const auto began = std::chrono::steady_clock::now();
++    bool ahead = false;
++    const auto result = reader.Read(path.string(), offset, length, destination, &ahead);
++    switch (result) {
++    case DvdReadAhead::Result::Ok: failure = DvdReadContract::HostReadFailure::None; break;
++    case DvdReadAhead::Result::MissingFile: failure = DvdReadContract::HostReadFailure::MissingFile; break;
++    case DvdReadAhead::Result::BadOffset: failure = DvdReadContract::HostReadFailure::BadOffset; break;
++    case DvdReadAhead::Result::ShortRead: failure = DvdReadContract::HostReadFailure::ShortRead; break;
++    }
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++    static auto window = began;
++    static unsigned reads = 0, ready = 0, slowLength = 0;
++    static uint64_t bytes = 0, us = 0, slowUs = 0;
++    static std::string slowName;
++    const auto now = std::chrono::steady_clock::now();
++    const auto spent = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - began).count());
++    ++reads;
++    ready += ahead;
++    bytes += length;
++    us += spent;
++    if (spent > slowUs) {
++        slowUs = spent;
++        slowLength = length;
++        slowName = path.filename().string();
++    }
++    if (now - window >= std::chrono::seconds(10)) {
++        if (us >= 20000) {
++            char line[256];
++            std::snprintf(line, sizeof(line), "[dvd] last %u s: %u reads (%u fetched ahead), %u KB, %u ms waited; longest %u ms: %s, %u bytes",
++                          static_cast<unsigned>(std::chrono::duration_cast<std::chrono::seconds>(now - window).count()), reads, ready,
++                          static_cast<unsigned>(bytes / 1024), static_cast<unsigned>(us / 1000), static_cast<unsigned>(slowUs / 1000),
++                          slowName.c_str(), slowLength);
++#if defined(__SWITCH__)
++            SwitchBootLogExternal(line);
++#endif
++        }
++        window = now;
++        reads = ready = slowLength = 0;
++        bytes = us = slowUs = 0;
++    }
++    return result == DvdReadAhead::Result::Ok;
++}
++
+ // Async reads only once guest threads exist: before the scheduler runs there
+ // is nothing to sleep on, and nothing to deliver at.
+ bool DvdAsyncReady() {
+@@ -1267,7 +1326,7 @@
+ 
+ // The read now, on this thread (through the open files the worker keeps).
+ static int32_t DvdReadNow(DvdJob& job) {
+-    if (!DvdWorkerRead(job)) {
++    if (!HostRead(job.path, job.offset, job.length, job.data, job.failure)) {
+         return DvdReadFatal(job.block, HostPathText(job.path), job.reportOffset, job.length,
+                             DvdReadContract::Describe(job.failure));
+     }
+@@ -1454,7 +1513,7 @@
+         } else {
+             std::vector<uint8_t> tempBuf;
+             DvdReadContract::HostReadFailure failure;
+-            if (!DvdReadContract::ReadExact(readInfo.entry->hostPath,
++            if (!HostRead(readInfo.entry->hostPath,
+                                             readInfo.fileOffset,
+                                             readInfo.readLength,
+                                             tempBuf,
+@@ -1574,7 +1633,7 @@
+ 
+     std::vector<uint8_t> tempBuf;
+     DvdReadContract::HostReadFailure failure;
+-    if (!DvdReadContract::ReadExact(readInfo.entry->hostPath,
++    if (!HostRead(readInfo.entry->hostPath,
+                                     readInfo.fileOffset,
+                                     readInfo.readLength,
+                                     tempBuf,
+diff --git a/src/platform/include/hle/dvd_readahead.h b/src/platform/include/hle/dvd_readahead.h
+new file mode 100644
+--- /dev/null
++++ b/src/platform/include/hle/dvd_readahead.h
+@@ -0,0 +1,208 @@
++// Disc reads for the game's thread: files kept open, and the next block of a
++// file that is read in order (a movie, music, a voice) fetched beforehand by a
++// thread of its own. The game's thread asks and has its bytes on return, as
++// before; only the wait for the card is gone when the block is already here.
++// No Switch or runtime types: tools/tests/read-ahead runs it on a PC.
++#pragma once
++
++#include <algorithm>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace DvdReadAhead {
++
++enum class Result { Ok, MissingFile, BadOffset, ShortRead };
++
++// A few files kept open, the one used last at the back. One thread's own.
++class OpenFiles {
++public:
++    static constexpr size_t kMost = 8;
++    ~OpenFiles() {
++        for (const Open& open : m_open) std::fclose(open.file);
++    }
++    // got: the bytes there were, fewer than asked for with ShortRead
++    Result Read(const std::string& path, uint64_t offset, uint8_t* to, size_t length, size_t* got = nullptr) {
++        if (got) *got = 0;
++        FILE* file = Get(path);
++        if (!file) return Result::MissingFile;
++        if (length == 0) return Result::Ok;
++        if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return Result::BadOffset;
++        const size_t n = std::fread(to, 1, length, file);
++        if (got) *got = n;
++        if (n != length) {
++            std::clearerr(file);
++            return Result::ShortRead;
++        }
++        return Result::Ok;
++    }
++
++private:
++    struct Open {
++        std::string path;
++        FILE* file;
++    };
++    FILE* Get(const std::string& path) {
++        for (size_t i = 0; i < m_open.size(); ++i) {
++            if (m_open[i].path == path) {
++                std::rotate(m_open.begin() + static_cast<std::ptrdiff_t>(i),
++                            m_open.begin() + static_cast<std::ptrdiff_t>(i) + 1, m_open.end());
++                return m_open.back().file;
++            }
++        }
++        FILE* file = std::fopen(path.c_str(), "rb");
++        if (!file) return nullptr;
++        if (m_open.size() >= kMost) {
++            std::fclose(m_open.front().file);
++            m_open.erase(m_open.begin());
++        }
++        m_open.push_back({path, file});
++        return file;
++    }
++    std::vector<Open> m_open;
++};
++
++class Reader {
++public:
++    static constexpr size_t kStreams = 6;           // read in order at the same time
++    static constexpr size_t kLongest = 512 * 1024;  // a larger read is a load, not a stream
++    static constexpr uint64_t kGap = 4096;          // a block's end is short of the next one's sector
++
++    explicit Reader(void (*threadStart)() = nullptr) : m_threadStart(threadStart) {}
++    ~Reader() {
++        {
++            std::lock_guard<std::mutex> lock(m_mutex);
++            m_quit = true;
++        }
++        m_wake.notify_all();
++        if (m_thread.joinable()) m_thread.join();
++    }
++
++    // The game's thread (one caller at a time). ahead: all of it was here.
++    Result Read(const std::string& path, uint64_t offset, size_t length, std::vector<uint8_t>& out, bool* ahead = nullptr) {
++        std::lock_guard<std::mutex> caller(m_caller);
++        if (ahead) *ahead = false;
++        std::unique_lock<std::mutex> lock(m_mutex);
++        Stream* stream = nullptr;
++        for (Stream& s : m_streams) {
++            if (s.used != 0 && offset >= s.next && offset - s.next <= kGap && s.path == path) stream = &s;
++        }
++        const bool inOrder = stream != nullptr && length != 0;
++        out.resize(length);
++        size_t have = 0;
++        if (inOrder) {
++            if (stream->state == State::Queued && !stream->Covers(offset, length)) {
++                stream->state = State::Idle;  // (not begun, and needed now: quicker here)
++            }
++            m_done.wait(lock, [&] { return stream->state != State::Reading || stream->Covers(offset, length); });
++            const uint64_t skip = offset - stream->next;
++            if (skip < stream->data.size()) {
++                have = std::min<size_t>(length, stream->data.size() - static_cast<size_t>(skip));
++                std::memcpy(out.data(), stream->data.data() + skip, have);
++            }
++        }
++        if (have != length || length == 0) {
++            lock.unlock();
++            const Result result = m_files.Read(path, offset + have, out.data() + have, length - have);
++            if (result != Result::Ok) return result;
++            lock.lock();
++        }
++        if (length == 0) return Result::Ok;
++        if (ahead) *ahead = have == length;
++        if (!stream) {
++            // the one unused for longest; one being read is left alone
++            for (Stream& s : m_streams) {
++                if (s.state != State::Reading && (!stream || s.used < stream->used)) stream = &s;
++            }
++            if (!stream) return Result::Ok;
++            stream->path = path;
++            stream->state = State::Idle;
++            stream->longest = 0;
++            std::vector<uint8_t>().swap(stream->data);
++        }
++        // what is left of the bytes fetched stays, from this read's end on
++        const uint64_t end = offset + length;
++        if (inOrder) {
++            const size_t gone = static_cast<size_t>(std::min<uint64_t>(end - stream->next, stream->data.size()));
++            stream->data.erase(stream->data.begin(), stream->data.begin() + static_cast<std::ptrdiff_t>(gone));
++        }
++        stream->next = end;
++        stream->used = ++m_clock;
++        // (a movie starts with a load of a megabyte: that is not its blocks' length)
++        if (length <= kLongest) stream->longest = std::max(stream->longest - stream->longest / 8, length);
++        // (from the second read in order on: a single read tells nothing)
++        if (inOrder && stream->state == State::Idle && length <= kLongest && stream->data.size() < stream->Want()) {
++            stream->state = State::Queued;
++            if (!m_thread.joinable()) m_thread = std::thread([this] { Run(); });
++            lock.unlock();
++            m_wake.notify_one();
++        }
++        return Result::Ok;
++    }
++
++private:
++    enum class State { Idle, Queued, Reading };
++    struct Stream {
++        std::string path;
++        uint64_t next = 0;  // where the last read ended
++        uint64_t used = 0;  // 0: never
++        size_t longest = 0;
++        State state = State::Idle;
++        std::vector<uint8_t> data;  // the file from next on
++        // the longest read lately, and room for the sector it may start late
++        size_t Want() const { return longest + static_cast<size_t>(kGap); }
++        bool Covers(uint64_t offset, size_t length) const { return offset - next + length <= data.size(); }
++    };
++    void Run() {
++        if (m_threadStart) m_threadStart();
++        OpenFiles files;  // (its own: a load on the game's thread need not wait for it)
++        std::vector<uint8_t> bytes;
++        std::unique_lock<std::mutex> lock(m_mutex);
++        for (;;) {
++            Stream* stream = nullptr;
++            m_wake.wait(lock, [&] {
++                stream = nullptr;
++                for (Stream& s : m_streams) {
++                    if (s.state == State::Queued && (!stream || s.used < stream->used)) stream = &s;
++                }
++                return m_quit || stream != nullptr;
++            });
++            if (m_quit) return;
++            const size_t there = stream->data.size();
++            if (there >= stream->Want()) {
++                stream->state = State::Idle;
++                continue;
++            }
++            stream->state = State::Reading;  // (the stream is this file's until it is not)
++            const std::string path = stream->path;
++            const uint64_t offset = stream->next + there;
++            bytes.resize(stream->Want() - there);
++            lock.unlock();
++            size_t got = 0;
++            files.Read(path, offset, bytes.data(), bytes.size(), &got);
++            lock.lock();
++            // (short at the file's end, nothing from a bad card: the game's own
++            // read finds out). The game may have read on meanwhile, from what
++            // was here: next moved, but the bytes still follow the ones left.
++            stream->data.insert(stream->data.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(got));
++            stream->state = State::Idle;
++            m_done.notify_all();
++        }
++    }
++
++    std::mutex m_caller, m_mutex;
++    std::condition_variable m_wake, m_done;
++    OpenFiles m_files;
++    Stream m_streams[kStreams];
++    uint64_t m_clock = 0;
++    bool m_quit = false;
++    std::thread m_thread;
++    void (*m_threadStart)();
++};
++
++}  // namespace DvdReadAhead

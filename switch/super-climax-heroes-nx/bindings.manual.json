@@ -1,0 +1,22 @@
+{
+ "AIGetDSPSampleRate_8012409c": "0x80219050",
+ "KPAD__Read_HLE": "0x8026AB60",
+ "NANDCreateDir_HLE": "0x80272A10",
+ "NANDCreate_HLE": "0x80271EF0",
+ "NANDGetLengthAsync_HLE": "0x80272EC0",
+ "NANDInit_HLE": "0x802757A0",
+ "NANDPrivateCreateAsync_HLE": "0x80272070",
+ "NANDPrivateCreateDirAsync_HLE": "0x80272B10",
+ "OS__ExceptionInit_801a00e0": "0x80278210",
+ "OS__Report_801a25d0": "0x8027A7F0",
+ "OS____InitMemoryProtection_801a7dfc": "0x8027F720",
+ "OS____InterruptInit_801a661c": "0x8027E6F0",
+ "WPADGetDataFormat_HLE": "0x80297F30",
+ "WPADProbe_HLE": "0x80297D20",
+ "WPADSetConnectCallback_HLE": "0x80297E40",
+ "WPADSetDataFormat_HLE": "0x80297F80",
+ "WPADSetExtensionCallback_HLE": "0x80297ED0",
+ "WPADSetSamplingCallback_HLE": "0x80297DB0",
+ "__OSSetInterruptHandler_801a65f8_hle": "0x8027E6C0",
+ "memset": "0x80004350"
+}

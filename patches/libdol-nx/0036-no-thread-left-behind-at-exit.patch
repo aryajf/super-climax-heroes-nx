@@ -1,0 +1,39 @@
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -1839,6 +1839,10 @@
+ }
+ #endif
+ 
++#if defined(__SWITCH__)
++extern "C" u32 __nx_applet_exit_mode;  // (libnx: 1 = ask the system to close the program)
++#endif
++
+ static void AtExitHandler() {
+ #if defined(__SWITCH__)
+     {
+@@ -2701,6 +2705,11 @@
+     if (WiinxBootMenu != nullptr && WiinxBootMenu() != 0) {
+         DVD_HLE_PrescanDiscEnd();
+         SwitchBootLogExternal("[boot] exit chosen in the start menu");
++        // (AtExitHandler is not registered yet: the homebrew loader takes the
++        // program out of memory next, and a thread still in it faults there -
++        // super-climax-heroes-nx testing run 5)
++        StopSwitchWatchdog();
++        StopSwitchLogThread();
+         return 0;
+     }
+     // A game may check its heap around the first big allocation (libnx
+@@ -2737,6 +2746,13 @@
+     std::signal(SIGABRT, AbortSignalHandler);
+     // Install exit/terminate handlers to ensure we get crash info
+     std::atexit(AtExitHandler);
++#if defined(__SWITCH__)
++    // From here on the game has threads that run until the end (GX, shaders,
++    // textures, sound, disc). Back in the homebrew loader they would fault once
++    // it unmaps the program: every way out asks the system to close the whole
++    // process instead (_Exit too, which skips AtExitHandler).
++    __nx_applet_exit_mode = 1;
++#endif
+     std::set_terminate(TerminateHandler);
+     
+     std::string currentEntryLabel;

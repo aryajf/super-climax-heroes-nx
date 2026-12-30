@@ -1,0 +1,718 @@
+diff --git a/include/wiinx/format/gx/state.hpp b/include/wiinx/format/gx/state.hpp
+index 158b7cf..4151740 100644
+--- a/include/wiinx/format/gx/state.hpp
++++ b/include/wiinx/format/gx/state.hpp
+@@ -134,6 +134,13 @@ class State {
+     // invalidations) and a write under a pending mask always count.
+     bool BpUnchanged(std::uint32_t value) const;
+     bool XfUnchanged(std::uint32_t address, const std::uint32_t* words, std::uint32_t count) const;
++    // A palette load (BP 0x64 where from, 0x65 where to) is no change by itself.
++    // The source is only a note for the 0x65 after it, and a palette loaded again
++    // from the same place to the same line leaves what a draw makes of it as it
++    // was (its colours are looked at under GXInvalidateTexAll, BP 0x66, and once a
++    // frame, as before). Every model of Sengoku Basara 2 loads its palettes anew:
++    // half of a battle's GPU draws were split there (testing run 51).
++    bool NotePalette(std::uint32_t value);
+     // texture map 0..7, and the palette load at a TMEM address
+     TexMap Texture(std::uint8_t map) const;
+     TlutLoad Tlut(std::uint32_t tmem) const;
+@@ -228,8 +235,56 @@ class State {
+     std::array<float, 6> mViewport{};
+     std::array<float, 6> mProjParams{};
+     bool mProjOrtho = false;
+-    // TMEM's palette area by 512-byte line: what was loaded at each
+-    std::array<TlutLoad, 1024> mTluts{};
++    // TMEM's palette area by 512-byte line: what was loaded at each. A copy of
++    // the State (the draw pipe's, one per batch) takes the lines a game has
++    // loaded, a handful, not the 8 KB: two thirds of what it copied.
++    class TlutTable {
++      public:
++        TlutTable() = default;
++        TlutTable(const TlutTable& o) { *this = o; }
++        TlutTable& operator=(const TlutTable& o) {
++            if (this == &o) {
++                return *this;
++            }
++            if (o.mCount > kKnown) {
++                mAt = o.mAt;
++            } else {
++                bool grown = mCount <= o.mCount;  // (this one's lines are the other's first ones)
++                for (std::uint32_t i = 0; grown && i < mCount; ++i) {
++                    grown = mLines[i] == o.mLines[i];
++                }
++                if (!grown) {
++                    mAt.fill(TlutLoad{});
++                }
++                for (std::uint32_t i = 0; i < o.mCount; ++i) {
++                    mAt[o.mLines[i]] = o.mAt[o.mLines[i]];
++                    mLines[i] = o.mLines[i];
++                }
++            }
++            mCount = o.mCount;
++            return *this;
++        }
++        const TlutLoad& operator[](std::size_t line) const { return mAt[line]; }
++        void Set(std::uint32_t line, const TlutLoad& load) {
++            bool known = mCount > kKnown;
++            for (std::uint32_t i = 0; !known && i < mCount; ++i) {
++                known = mLines[i] == line;
++            }
++            if (!known) {
++                if (mCount < kKnown) {
++                    mLines[mCount] = static_cast<std::uint16_t>(line);
++                }
++                ++mCount;
++            }
++            mAt[line] = load;
++        }
++
++      private:
++        static constexpr std::uint32_t kKnown = 48;  // more lines than this: all of it is copied
++        std::array<TlutLoad, 1024> mAt{};
++        std::array<std::uint16_t, kKnown> mLines{};
++        std::uint32_t mCount = 0;
++    } mTluts;
+     std::uint64_t mGeneration = 0;
+     mutable std::uint32_t mDirty = kDirtyAll;
+ 
+diff --git a/src/format/gx/command.cpp b/src/format/gx/command.cpp
+index fe1dcd4..bbcd7dd 100644
+--- a/src/format/gx/command.cpp
++++ b/src/format/gx/command.cpp
+@@ -557,7 +557,7 @@ std::size_t CommandProcessor::Run(const std::uint8_t* data, std::size_t size) {
+             if (size - pos < 4) {
+                 return start;
+             }
+-            if (!mState.BpUnchanged(Be32(data + pos))) {
++            if (!mState.BpUnchanged(Be32(data + pos)) && !mState.NotePalette(Be32(data + pos))) {
+                 BeforeChange(1u << 16 | data[pos]);
+                 mState.ApplyBP(Be32(data + pos));
+             }
+diff --git a/src/format/gx/state.cpp b/src/format/gx/state.cpp
+index 8e75e2b..52deda2 100644
+--- a/src/format/gx/state.cpp
++++ b/src/format/gx/state.cpp
+@@ -523,6 +523,28 @@ bool State::BpUnchanged(std::uint32_t value) const {
+     return (mBpRegs[reg] & 0x00FFFFFF) == (value & 0x00FFFFFF);
+ }
+ 
++bool State::NotePalette(std::uint32_t value) {
++    const std::uint32_t reg = value >> 24, v = value & 0x00FFFFFF;
++    if (mBpMask != 0x00FFFFFF) {
++        return false;
++    }
++    if (reg == 0x64) {
++        mBpRegs[0x64] = v;
++        mBpWritten[1] |= 1ull << (0x64 - 64);
++        return true;
++    }
++    if (reg != 0x65) {
++        return false;
++    }
++    const TlutLoad& now = mTluts[Bits(v, 10, 0)];
++    if (now.entries == 0 || now.address != (mBpRegs[0x64] & 0x00FFFFFF) << 5 || now.entries != Bits(v, 11, 10) * 16) {
++        return false;
++    }
++    mBpRegs[0x65] = v;  // (what a later write under a mask keeps bits of)
++    mBpWritten[1] |= 1ull << (0x65 - 64);
++    return true;
++}
++
+ bool State::XfUnchanged(std::uint32_t address, const std::uint32_t* words, std::uint32_t count) const {
+     if (address + count > kXfShadow) {
+         return false;
+@@ -627,7 +649,7 @@ void State::ApplyBP(std::uint32_t value) {
+     switch (reg) {
+     case 0x65: {  // a palette loaded from memory (0x64) into TMEM
+         const std::uint32_t line = Bits(v, 10, 0);
+-        mTluts[line] = {(mBpRegs[0x64] & 0x00FFFFFF) << 5, Bits(v, 11, 10) * 16};
++        mTluts.Set(line, {(mBpRegs[0x64] & 0x00FFFFFF) << 5, Bits(v, 11, 10) * 16});
+         break;
+     }
+     case 0x00: {  // gen mode
+diff --git a/src/format/gx/vertex_stream.cpp b/src/format/gx/vertex_stream.cpp
+index ec7d849..7993efb 100644
+--- a/src/format/gx/vertex_stream.cpp
++++ b/src/format/gx/vertex_stream.cpp
+@@ -174,6 +174,34 @@ void ReadAll(const std::uint8_t* p, std::size_t stride, float* o, std::size_t n,
+     }
+ }
+ 
++// a colour of a fixed type, as ReadColor reads it: the 256 values it can give,
++// divided once
++constexpr std::array<float, 256> kUnit = [] {
++    std::array<float, 256> t{};
++    for (unsigned i = 0; i < 256; ++i) {
++        t[i] = static_cast<float>(i) / 255.0f;
++    }
++    return t;
++}();
++template <ColorType T>
++inline void ReadColorAs(const std::uint8_t* p, float* o) {
++    if constexpr (T == ColorType::RGB565) {
++        const unsigned v = p[0] << 8 | p[1];
++        o[0] = kUnit[(v >> 11 & 0x1f) * 255 / 31], o[1] = kUnit[(v >> 5 & 0x3f) * 255 / 63];
++        o[2] = kUnit[(v & 0x1f) * 255 / 31], o[3] = 1.0f;
++    } else if constexpr (T == ColorType::RGBA4) {
++        const unsigned v = p[0] << 8 | p[1];
++        o[0] = kUnit[(v >> 12 & 0xf) * 17], o[1] = kUnit[(v >> 8 & 0xf) * 17];
++        o[2] = kUnit[(v >> 4 & 0xf) * 17], o[3] = kUnit[(v & 0xf) * 17];
++    } else if constexpr (T == ColorType::RGBA8) {
++        o[0] = kUnit[p[0]], o[1] = kUnit[p[1]], o[2] = kUnit[p[2]], o[3] = kUnit[p[3]];
++    } else if constexpr (T == ColorType::RGB8 || T == ColorType::RGBX8) {
++        o[0] = kUnit[p[0]], o[1] = kUnit[p[1]], o[2] = kUnit[p[2]], o[3] = 1.0f;
++    } else {
++        ReadColor(p, T, o);
++    }
++}
++
+ }  // namespace
+ 
+ std::size_t ConversionStepBytes(const ConversionStep& step) {
+@@ -345,8 +373,17 @@ void ConvertStep(const ConversionStep& s, const FusedSource& f, unsigned step, s
+             break;
+         }
+     } else if (s.kind == kColor) {
+-        const ColorType type = static_cast<ColorType>(s.type);
+-        ForEachVertex<Kind>(f, step, n, o, [&](const std::uint8_t* p, float* q) { ReadColor(p, type, q); });
++        const auto all = [&]<ColorType T>() {
++            ForEachVertex<Kind>(f, step, n, o, [](const std::uint8_t* p, float* q) { ReadColorAs<T>(p, q); });
++        };
++        switch (static_cast<ColorType>(s.type)) {
++        case ColorType::RGB565: all.template operator()<ColorType::RGB565>(); break;
++        case ColorType::RGB8: all.template operator()<ColorType::RGB8>(); break;
++        case ColorType::RGBX8: all.template operator()<ColorType::RGBX8>(); break;
++        case ColorType::RGBA4: all.template operator()<ColorType::RGBA4>(); break;
++        case ColorType::RGBA6: all.template operator()<ColorType::RGBA6>(); break;
++        case ColorType::RGBA8: all.template operator()<ColorType::RGBA8>(); break;
++        }
+     } else {
+         ForEachVertex<Kind>(f, step, n, o, [&](const std::uint8_t* p, float* q) { q[0] = static_cast<float>(p[0] & 0x3fu); });
+     }
+@@ -357,15 +394,16 @@ std::size_t ConvertVerticesFused(const ConversionPlan& plan, const FusedSource&
+     if (plan.stride == 0 || source.records == nullptr || out == nullptr) {
+         return 0;
+     }
++    // (what every vertex starts as, made once and copied)
++    alignas(16) float blank[kVertexFloats] = {};
++    if (plan.white0) {
++        blank[6] = blank[7] = blank[8] = blank[9] = 1.0f;
++    }
++    if (plan.white1) {
++        blank[10] = blank[11] = blank[12] = blank[13] = 1.0f;
++    }
+     for (std::size_t v = 0; v < count; ++v) {
+-        float* o = out + v * kVertexFloats;
+-        std::memset(o, 0, kVertexFloats * sizeof(float));
+-        if (plan.white0) {
+-            o[6] = o[7] = o[8] = o[9] = 1.0f;
+-        }
+-        if (plan.white1) {
+-            o[10] = o[11] = o[12] = o[13] = 1.0f;
+-        }
++        std::memcpy(out + v * kVertexFloats, blank, sizeof(blank));
+     }
+     for (unsigned i = 0; i < plan.count; ++i) {
+         const ConversionStep& s = plan.steps[i];
+diff --git a/src/platform/gpu/dk.h b/src/platform/gpu/dk.h
+index 2130ba9..8a48514 100644
+--- a/src/platform/gpu/dk.h
++++ b/src/platform/gpu/dk.h
+@@ -202,7 +202,15 @@ void bind(const PipelineState& state);
+ // memory by `fill` (count * kVertexFloats floats): no converted copy in between
+ bool draw_filled(const wiinx::gx::State& state, uint8_t gxPrimitive, uint32_t count, uint32_t width, uint32_t height,
+                  const wiinx::gx::CommandProcessor::Memory& memory, const uint32_t* indices, uint32_t indexCount,
+-                 const std::function<void(float*)>& fill);
++                 const std::function<void(float*)>& fill, const Allocation* ready = nullptr);
++// (`ready`: the vertices' staging memory, filled already; `fill` is not called)
++// Where the GPU's time goes: a time stamp in the command stream, everything
++// after it counted as `kind` until the next (gx_frame_done reads the frame's
++// back when the GPU is long done with it).
++enum GpuKind : uint8_t { GpuScene, GpuCopies, GpuPresent, GpuIdle, GpuKinds };
++void gpu_mark(GpuKind kind);
++// per kind, in ns, since the last call; and the frames that was
++uint32_t gpu_times(uint64_t (&ns)[GpuKinds]);
+ // A batch in parts, one GPU draw each, all with the one state: its own indices
+ // `first` .. `first` + `indexCount`, or (indices set) vertices and 32-bit
+ // indices that already lie in the GPU's memory.
+@@ -216,7 +224,8 @@ struct Segment {
+ Buffer gx_kept_memory(uint32_t size);
+ bool draw_segments(const wiinx::gx::State& state, uint8_t gxPrimitive, uint32_t count, uint32_t width, uint32_t height,
+                    const wiinx::gx::CommandProcessor::Memory& memory, const uint32_t* indices, uint32_t indexCount,
+-                   const std::function<void(float*)>& fill, const Segment* segments, uint32_t segmentCount);
++                   const std::function<void(float*)>& fill, const Segment* segments, uint32_t segmentCount,
++                   const Allocation* ready = nullptr);
+ bool draw_converted(const wiinx::gx::State& state, uint8_t gxPrimitive, const float* vertices, uint32_t count,
+                     uint32_t width, uint32_t height, const wiinx::gx::CommandProcessor::Memory& memory,
+                     const uint32_t* indices = nullptr, uint32_t indexCount = 0);
+diff --git a/src/platform/gpu/dk_device_switch.cpp b/src/platform/gpu/dk_device_switch.cpp
+index f8e211b..ee66409 100644
+--- a/src/platform/gpu/dk_device_switch.cpp
++++ b/src/platform/gpu/dk_device_switch.cpp
+@@ -40,6 +40,19 @@ struct FrameRing {
+     used = offset + size;
+     return {block, offset, size};
+   }
++
++  // the same, for memory the parser and the draw thread both take from
++  Allocation take_shared(uint32_t size, uint32_t alignment) {
++    const uint32_t end = base + slice;
++    uint32_t seen = __atomic_load_n(&used, __ATOMIC_RELAXED);
++    for (;;) {
++      const uint32_t offset = align_up(seen, alignment);
++      if (offset + size > end)
++        return {};
++      if (__atomic_compare_exchange_n(&used, &seen, offset + size, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        return {block, offset, size};
++    }
++  }
+ };
+ 
+ struct State {
+@@ -204,7 +217,7 @@ void submit() {
+ 
+ void submit_list() { dkQueueSubmitCommands(g.queue, dkCmdBufFinishList(g.commands)); }
+ 
+-Allocation stage(uint32_t size, uint32_t alignment) { return g.staging.take(size, alignment); }
++Allocation stage(uint32_t size, uint32_t alignment) { return g.staging.take_shared(size, alignment); }
+ 
+ DkCmdBuf transfer() { return g.transfer; }
+ 
+diff --git a/src/platform/gpu/dk_gx_renderer_switch.cpp b/src/platform/gpu/dk_gx_renderer_switch.cpp
+index 803b6cc..09d1784 100644
+--- a/src/platform/gpu/dk_gx_renderer_switch.cpp
++++ b/src/platform/gpu/dk_gx_renderer_switch.cpp
+@@ -29,7 +29,9 @@ extern "C" uint32_t WiinxPortMenuGraphicsOptions() __attribute__((weak));
+ #include <algorithm>
+ #include <cstring>
+ #include <memory>
++#include <type_traits>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ namespace dol::dk {
+@@ -155,6 +157,19 @@ struct ShaderPair {
+ 
+ std::unordered_map<std::string, ShaderPair> g_shaderPairs;
+ 
++// The pairs asked for lately, by the configurations' bytes as they are: naming
++// one by its key built two strings on the heap for most draws, a tenth of the
++// draw thread's time (testing run 51). Bytes that differ only in padding miss
++// and take the long way; equal bytes are equal configurations.
++struct PairMemo {
++  VertexConfig vertex;
++  TevConfig tev;
++  const ShaderPair* pair = nullptr;
++  bool fast = false;
++};
++static_assert(std::is_trivially_copyable_v<VertexConfig> && std::is_trivially_copyable_v<TevConfig>);
++PairMemo g_pairMemo[128];
++
+ uint32_t graphics_options();  // (below)
+ // (graphics option bit 21) the TEV in whole numbers held in floats: the same
+ // colours in less than half the GPU instructions (tev.hpp, FastGenerator)
+@@ -167,7 +182,23 @@ void tev_uniforms(const State& state, const TevConfig& tev, std::vector<uint8_t>
+   }
+ }
+ 
++const ShaderPair& shaders_named(const VertexConfig& vertexConfig, const TevConfig& tev);
+ const ShaderPair& shaders_for(const VertexConfig& vertexConfig, const TevConfig& tev) {
++  const bool fast = fast_tev();
++  const uint64_t h = XXH64(&tev, sizeof(tev), XXH64(&vertexConfig, sizeof(vertexConfig), fast));
++  PairMemo& memo = g_pairMemo[(h ^ h >> 32) % 128];
++  if (memo.pair && memo.fast == fast && std::memcmp(&memo.vertex, &vertexConfig, sizeof(vertexConfig)) == 0 &&
++      std::memcmp(&memo.tev, &tev, sizeof(tev)) == 0) {
++    return *memo.pair;
++  }
++  const ShaderPair& pair = shaders_named(vertexConfig, tev);  // (the map's nodes stay where they are)
++  std::memcpy(static_cast<void*>(&memo.vertex), &vertexConfig, sizeof(vertexConfig));
++  std::memcpy(static_cast<void*>(&memo.tev), &tev, sizeof(tev));
++  memo.fast = fast;
++  memo.pair = &pair;
++  return pair;
++}
++const ShaderPair& shaders_named(const VertexConfig& vertexConfig, const TevConfig& tev) {
+   std::string key = VertexConfigKey(vertexConfig);
+   key.push_back('|');
+   key += TevConfigKey(tev, fast_tev());
+@@ -717,7 +748,59 @@ constexpr uint32_t kEvictAge = 300;
+ 
+ void probe_finish();  // (the probe, below)
+ 
++namespace {
++constexpr uint32_t kGpuFrames = 4, kGpuMarks = 48;
++struct GpuFrame {
++  Allocation at;
++  uint32_t count = 0, frame = 0;
++  uint8_t kind[kGpuMarks];
++};
++GpuFrame g_gpuFrames[kGpuFrames];
++uint64_t g_gpuNs[GpuKinds];
++uint32_t g_gpuCounted = 0;
++}  // namespace
++
++void gpu_mark(GpuKind kind) {
++  GpuFrame& f = g_gpuFrames[g_frame % kGpuFrames];
++  if (f.frame != g_frame || !f.at) {
++    f = GpuFrame{};
++    f.frame = g_frame;
++    f.at = stage(kGpuMarks * 16, 16);
++  }
++  // (the last place is kept for the frame's end)
++  if (!f.at || f.count >= kGpuMarks - (kind == GpuIdle ? 0u : 1u)) {
++    return;
++  }
++  dkCmdBufReportCounter(commands(), DkCounter_Timestamp, f.at.gpu() + f.count * 16);
++  f.kind[f.count++] = kind;
++}
++
++uint32_t gpu_times(uint64_t (&ns)[GpuKinds]) {
++  std::memcpy(ns, g_gpuNs, sizeof(ns));
++  std::memset(g_gpuNs, 0, sizeof(g_gpuNs));
++  return std::exchange(g_gpuCounted, 0u);
++}
++
++// (just after a present: its frame_end waited for the frame whose staging
++// memory comes round again now, so its stamps are written and not yet reused)
++void gpu_collect() {
++  GpuFrame& f = g_gpuFrames[(g_frame + 1 - kFrames) % kGpuFrames];
++  if (g_frame + 1 < kFrames || f.frame != g_frame + 1 - kFrames || !f.at || f.count < 2) {
++    return;
++  }
++  const auto* stamps = static_cast<const uint64_t*>(f.at.cpu());  // (value, time)
++  for (uint32_t i = 0; i + 1 < f.count; ++i) {
++    const uint64_t a = stamps[i * 2 + 1], b = stamps[i * 2 + 3];
++    if (b > a) {
++      g_gpuNs[f.kind[i]] += dkTimestampToNs(b - a);
++    }
++  }
++  ++g_gpuCounted;
++  f.at = {};
++}
++
+ void gx_frame_done() {
++  gpu_collect();
+   probe_finish();
+   ++g_frame;
+   g_customUploaded = 0;
+@@ -814,6 +897,8 @@ void main() {
+         for (int x = s0.x; x < s1.x && x < s0.x + 16; ++x) {
+             if (depth) {
+                 z += fetchDepth(ivec2(x, y));
++            } else if (taps.x == 0.0 && taps.z == 0.0) {
++                sum += taps.y * fetch(ivec2(x, y));
+             } else {
+                 sum += taps.x * fetch(ivec2(x, y - step)) + taps.y * fetch(ivec2(x, y)) + taps.z * fetch(ivec2(x, y + step));
+             }
+@@ -1378,6 +1463,47 @@ struct DrawCache {
+ 
+ void gx_rebind_all() { g_drawCache.rebindAll = true; }
+ 
++// Where two blocks of `size` bytes differ: from the first word that does to past
++// the last, in bytes; false when they are the same. (64 bytes, then a word at a
++// time: byte by byte through 3 KB of matrices for every draw was a sixth of the
++// draw thread's time, testing run 51.)
++bool changed_words(const uint8_t* a, const uint8_t* b, size_t size, size_t& first, size_t& last) {
++  const auto differ = [&](size_t at, size_t n) { return std::memcmp(a + at, b + at, n) != 0; };
++  const auto block = [&](size_t at) {
++    uint64_t x[8], y[8], d = 0;
++    std::memcpy(x, a + at, 64);
++    std::memcpy(y, b + at, 64);
++    for (int i = 0; i < 8; ++i) {
++      d |= x[i] ^ y[i];
++    }
++    return d != 0;
++  };
++  first = 0;
++  while (first + 64 <= size && !block(first)) {
++    first += 64;
++  }
++  while (first + 4 <= size && !differ(first, 4)) {
++    first += 4;
++  }
++  if (first >= size || (first + 4 > size && !differ(first, size - first))) {
++    return false;
++  }
++  last = size;
++  if (const size_t tail = size & 3; tail != 0) {
++    if (differ(size - tail, tail)) {
++      return true;
++    }
++    last -= tail;
++  }
++  while (last >= first + 64 && !block(last - 64)) {
++    last -= 64;
++  }
++  while (last > first + 4 && !differ(last - 4, 4)) {
++    last -= 4;
++  }
++  return true;
++}
++
+ // A uniform block staged once a frame, then changed in place by pushing only
+ // the bytes that differ (dkCmdBufPushConstants: written from the command
+ // stream, in order with the draws). Staging the whole block for every draw
+@@ -1406,22 +1532,10 @@ struct PushedBlock {
+       return gpu;
+     }
+     bind = false;
+-    size_t first = 0;
+-    while (first < block.size() && block[first] == bytes[first]) {
+-      ++first;
+-    }
+-    if (first == block.size()) {
++    size_t first = 0, last = 0;
++    if (!changed_words(block.data(), bytes.data(), block.size(), first, last)) {
+       return gpu;  // unchanged
+     }
+-    size_t last = block.size();
+-    while (last > first && block[last - 1] == bytes[last - 1]) {
+-      --last;
+-    }
+-    first &= ~size_t(3);
+-    last = (last + 3) & ~size_t(3);
+-    if (last > block.size()) {
+-      last = block.size();
+-    }
+     dkCmdBufPushConstants(cmd, gpu, size, static_cast<uint32_t>(first), static_cast<uint32_t>(last - first),
+                           block.data() + first);
+     std::memcpy(bytes.data() + first, block.data() + first, last - first);
+@@ -2030,17 +2144,19 @@ bool draw_gx(const State& state, const Draw& draw, uint32_t width, uint32_t heig
+ 
+ bool draw_filled(const State& state, uint8_t gxPrimitive, uint32_t count, uint32_t width, uint32_t height,
+                  const CommandProcessor::Memory& memory, const uint32_t* indices, uint32_t indexCount,
+-                 const std::function<void(float*)>& fill) {
++                 const std::function<void(float*)>& fill, const Allocation* ready) {
+   DkPrimitive primitive;
+   if (count == 0 || !primitive_of(gxPrimitive, &primitive)) {
+     return false;
+   }
+   const uint32_t vertexBytes = count * static_cast<uint32_t>(kVertexFloats * sizeof(float));
+-  Allocation staged = stage(vertexBytes, 16);
++  Allocation staged = ready ? *ready : stage(vertexBytes, 16);
+   if (!staged) {
+     return false;
+   }
+-  fill(static_cast<float*>(staged.cpu()));
++  if (!ready) {
++    fill(static_cast<float*>(staged.cpu()));
++  }
+   Allocation stagedIndices;
+   if (indexCount != 0) {
+     stagedIndices = stage(indexCount * 4u, 16);
+@@ -2057,19 +2173,22 @@ bool draw_filled(const State& state, uint8_t gxPrimitive, uint32_t count, uint32
+ 
+ bool draw_segments(const State& state, uint8_t gxPrimitive, uint32_t count, uint32_t width, uint32_t height,
+                    const CommandProcessor::Memory& memory, const uint32_t* indices, uint32_t indexCount,
+-                   const std::function<void(float*)>& fill, const Segment* segments, uint32_t segmentCount) {
++                   const std::function<void(float*)>& fill, const Segment* segments, uint32_t segmentCount,
++                   const Allocation* ready) {
+   DkPrimitive primitive;
+   if (segmentCount == 0 || !primitive_of(gxPrimitive, &primitive)) {
+     return false;
+   }
+   Allocation staged, stagedIndices;
+   if (indexCount != 0) {
+-    staged = stage(count * static_cast<uint32_t>(kVertexFloats * sizeof(float)), 16);
++    staged = ready ? *ready : stage(count * static_cast<uint32_t>(kVertexFloats * sizeof(float)), 16);
+     stagedIndices = stage(indexCount * 4u, 16);
+     if (!staged || !stagedIndices) {
+       return false;
+     }
+-    fill(static_cast<float*>(staged.cpu()));
++    if (!ready) {
++      fill(static_cast<float*>(staged.cpu()));
++    }
+     std::memcpy(stagedIndices.cpu(), indices, indexCount * 4u);
+   }
+   // each part with where its vertices and indices are
+diff --git a/src/platform/gpu/gx_native_switch.cpp b/src/platform/gpu/gx_native_switch.cpp
+index 86d6c51..bfb0f92 100644
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -196,9 +196,16 @@ struct DrawJob {
+   std::vector<DeferredDraw> deferred;
+   std::vector<wiinx::gx::ConversionPlan> plans;
+   std::vector<uint8_t> arena;
++  dk::Allocation staged;  // (converted by the parser: the vertices, where the GPU reads them)
+   uint32_t count = 0, width = 0, height = 0;
+   uint8_t primitive = 0;
+ };
++// With this many batches waiting the pipe is behind, and the parser converts the
++// next one's vertices itself instead of running into the full pipe and waiting
++// there: in the arena the pipe took 18 ms a frame and the parser slept half its
++// time (testing run 51). And a parser that does have to wait sleeps until a few
++// slots are free, not one - a kernel call each way for every batch otherwise.
++constexpr uint32_t kPipeBehind = 8, kPipeRoom = 12;
+ constexpr uint32_t kPipeJobs = 16;  // (8 before build 54: the parser waited for a free slot 300 ms per 60 frames)
+ struct DrawPipe {
+   std::mutex lock;
+@@ -206,6 +213,9 @@ struct DrawPipe {
+   DrawJob jobs[kPipeJobs];
+   uint32_t head = 0, queued = 0;  // (lock) the next to run; waiting or running
+   bool waiting = false;           // (lock) the pipe's thread is asleep for work
++  bool roomWanted = false;        // (lock) the parser is asleep for a free slot
++  bool idleWanted = false;        // (lock) someone is asleep until all is drawn
++  std::atomic<uint32_t> helped{0};      // batches whose vertices the parser converted
+   std::once_flag started;
+   std::atomic<uint64_t> ticks{0};  // the pipe's time in draws
+   std::atomic<uint64_t> idleTicks{0};   // the pipe's thread asleep for work
+@@ -228,7 +238,6 @@ void pipe_loop() {
+       const uint64_t asleep = armGetSystemTick();
+       while (g_pipe.queued == 0) {
+         g_pipe.waiting = true;
+-        g_pipe.idle.notify_all();
+         g_pipe.wake.wait(held);
+       }
+       g_pipe.idleTicks.fetch_add(armGetSystemTick() - asleep, std::memory_order_relaxed);
+@@ -245,13 +254,14 @@ void pipe_loop() {
+                                   [&job](float* out) {
+                                     fill_vertices(out, job.vertices, job.count, job.deferred, job.plans, job.arena);
+                                   },
+-                                  job.segments.data(), static_cast<uint32_t>(job.segments.size()))
++                                  job.segments.data(), static_cast<uint32_t>(job.segments.size()),
++                                  job.staged ? &job.staged : nullptr)
+           : !job.deferred.empty()
+               ? dk::draw_filled(job.state, job.primitive, job.count, job.width, job.height, kGuestMemory,
+                                 job.indices.data(), static_cast<uint32_t>(job.indices.size()),
+                                 [&job](float* out) {
+                                   fill_vertices(out, job.vertices, job.count, job.deferred, job.plans, job.arena);
+-                                })
++                                }, job.staged ? &job.staged : nullptr)
+               : dk::draw_converted(job.state, job.primitive, job.vertices.data(), job.count, job.width,
+                                             job.height, kGuestMemory, job.indices.data(),
+                                             static_cast<uint32_t>(job.indices.size()));
+@@ -262,22 +272,30 @@ void pipe_loop() {
+     held.lock();
+     g_pipe.head = (g_pipe.head + 1) % kPipeJobs;
+     --g_pipe.queued;
+-    g_pipe.room.notify_one();
+-    if (g_pipe.queued == 0) {
++    if (g_pipe.roomWanted && g_pipe.queued <= kPipeRoom) {
++      g_pipe.roomWanted = false;
++      g_pipe.room.notify_one();
++    }
++    if (g_pipe.queued == 0 && g_pipe.idleWanted) {
++      g_pipe.idleWanted = false;
+       g_pipe.idle.notify_all();
+     }
+   }
+ }
+ 
+ // the slot to fill (waits while all are in flight)
+-DrawJob& pipe_claim() {
++DrawJob& pipe_claim(uint32_t& queued) {
+   std::call_once(g_pipe.started, [] { new std::thread(pipe_loop); });  // (kept: libnx has no detach)
+   std::unique_lock<std::mutex> held(g_pipe.lock);
+   if (g_pipe.queued >= kPipeJobs) {
+     const uint64_t waited = armGetSystemTick();
+-    g_pipe.room.wait(held, [] { return g_pipe.queued < kPipeJobs; });
++    do {
++      g_pipe.roomWanted = true;
++      g_pipe.room.wait(held);
++    } while (g_pipe.queued > kPipeRoom);
+     g_pipe.claimTicks.fetch_add(armGetSystemTick() - waited, std::memory_order_relaxed);
+   }
++  queued = g_pipe.queued;
+   return g_pipe.jobs[(g_pipe.head + g_pipe.queued) % kPipeJobs];
+ }
+ 
+@@ -297,7 +315,10 @@ void pipe_commit() {
+ // every batch sent so far has been drawn
+ void pipe_drain() {
+   std::unique_lock<std::mutex> held(g_pipe.lock);
+-  g_pipe.idle.wait(held, [] { return g_pipe.queued == 0; });
++  while (g_pipe.queued != 0) {
++    g_pipe.idleWanted = true;
++    g_pipe.idle.wait(held);
++  }
+ }
+ 
+ // (the GRAPHIC tab's "Render threads", graphics option bit 13)
+@@ -561,7 +582,8 @@ struct Renderer {
+     if (!batch.indices.empty() || !batch.segments.empty()) {
+       const Ticks timed{g_timing.gpu};
+       if (pipe_enabled()) {
+-        DrawJob& job = pipe_claim();
++        uint32_t queued = 0;
++        DrawJob& job = pipe_claim(queued);
+         const uint64_t fillStart = armGetSystemTick();
+         job.state = state;
+         state.TakeDirty();  // (the copy has what changed since the batch before: this one starts clean)
+@@ -575,6 +597,15 @@ struct Renderer {
+         job.primitive = batch.primitive;
+         job.width = width;
+         job.height = height;
++        job.staged = {};
++        if (queued >= kPipeBehind && !job.deferred.empty() && !job.indices.empty()) {
++          if (const dk::Allocation at = dk::stage(job.count * static_cast<uint32_t>(wiinx::gx::kVertexFloats * sizeof(float)), 16)) {
++            fill_vertices(static_cast<float*>(at.cpu()), job.vertices, job.count, job.deferred, job.plans, job.arena);
++            __asm__ volatile("dmb sy" ::: "memory");  // (written before the pipe's thread hands the draw to the GPU)
++            job.staged = at;
++            g_pipe.helped.fetch_add(1, std::memory_order_relaxed);
++          }
++        }
+         g_pipe.fillTicks.fetch_add(armGetSystemTick() - fillStart, std::memory_order_relaxed);
+         pipe_commit();
+       } else if (!batch.indices.empty()) {
+@@ -865,6 +896,7 @@ void begin_frame() {
+   dk::begin_pass(&color, 1, &depth, &width, &height);
+   height = screenHeight;  // (draws map GX's 480 lines onto this; the rest is the strip below)
+   dk::gx_rebind_all();
++  dk::gpu_mark(dk::GpuScene);
+   r.passOpen = true;
+   r.framePass = true;
+   r.width = width;
+@@ -1108,6 +1140,7 @@ void copy_display_now(uint32_t address, bool clear) {
+       snapshot(r, 99999);  // (the frame as finished)
+     }
+     dk::end_pass();
++    dk::gpu_mark(dk::GpuPresent);
+     // What the display copy takes (GXSetDispCopySrc) stretched over the whole
+     // screen, as VI stretches the XFB: Mario Kart Wii draws 608x456 of the EFB,
+     // and showing all 640x480 of it left black bars on the right and bottom.
+@@ -1242,11 +1275,17 @@ void copy_display_now(uint32_t address, bool clear) {
+             static_cast<unsigned long long>(g_timing.skipped),
+             static_cast<unsigned long long>(r.processor.TakeSlowLookups()));
+     dk::log("gx-native: pipe: draw thread drew %llu ms, asleep %llu ms; parser waited %llu ms for a free slot, "
+-            "%llu ms copying state",
++            "%llu ms copying state and converting %u batches itself",
+             static_cast<unsigned long long>(ticks_us(pipeDraw) / 1000),
+             static_cast<unsigned long long>(ticks_us(pipeIdle) / 1000),
+             static_cast<unsigned long long>(ticks_us(pipeClaim) / 1000),
+-            static_cast<unsigned long long>(ticks_us(pipeFill) / 1000));
++            static_cast<unsigned long long>(ticks_us(pipeFill) / 1000), g_pipe.helped.exchange(0));
++    uint64_t gpuNs[dk::GpuKinds] = {};
++    const uint32_t gpuFrames = dk::gpu_times(gpuNs);
++    dk::log("gx-native: gpu: %u frames: draws %llu ms, texture copies %llu ms, screen pass %llu ms; target %ux%u", gpuFrames,
++            static_cast<unsigned long long>(gpuNs[dk::GpuScene] / 1000000),
++            static_cast<unsigned long long>(gpuNs[dk::GpuCopies] / 1000000),
++            static_cast<unsigned long long>(gpuNs[dk::GpuPresent] / 1000000), r.width, r.height);
+     // (the GPU draws are sent from inside the command processor's run: its own
+     // share is the difference)
+     dk::log("gx-native: time: last 60 frames in %llu ms; render thread busy %llu ms (commands %llu, GPU draws "
+@@ -1396,6 +1435,7 @@ void present_now(uint32_t address) {
+     // "GPU at frame end" said 2 ms while presents took 19 ms each, testing
+     // run 21)
+     const Ticks timed{g_timing.frameDone};
++    dk::gpu_mark(dk::GpuIdle);
+     dk::present();
+     dk::gx_frame_done();
+   }
+@@ -1483,6 +1523,7 @@ void copy_tex_now(uint32_t address, uint16_t left, uint16_t top, uint16_t srcWid
+   // The copy reads what the pass drew, so the pass ends first, and reopens on
+   // the same image afterwards - kept, or cleared as the copy asks.
+   dk::end_pass();
++  dk::gpu_mark(dk::GpuCopies);
+   const float sx = static_cast<float>(r.width) / 640.0f;
+   const float sy = static_cast<float>(r.height) / 480.0f;
+   // Within the EFB's 528 lines (a blit out of bounds faults the GPU, and the
+@@ -1549,6 +1590,7 @@ void copy_tex_now(uint32_t address, uint16_t left, uint16_t top, uint16_t srcWid
+     dk::efb_copy(address & 0x1FFFFFFF, width, height, r.efb, r.efbView, r.depthView, source, r.memory, format,
+                  /*opaque=*/!r.state.Pixel().efbAlpha, taps, lineStep);
+   }
++  dk::gpu_mark(dk::GpuScene);
+   reopen(r, false);
+   if (clear) {
+     // A copy clears what it copied - its source rectangle - not the whole EFB:

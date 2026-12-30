@@ -1,0 +1,21 @@
+--- a/src/platform/system/system_bridge.cpp
++++ b/src/platform/system/system_bridge.cpp
+@@ -566,6 +566,8 @@
+         entries.push_back({0x80000004u, maker, "Disc maker/id"});
+         entries.push_back({0x80003180u, code, "OS app game code"});
+         entries.push_back({0x80003194u, code, "OS app gamename"});
++        // Started from a disc (0x80) and not from the NAND (0x81).
++        entries.push_back({0x80003184u, 0x80000000u, "Application type"});
+     } else {
+ #if defined(RUNTIME_CONFIG_HAS_TITLE_ID)
+         // A title launched from the NAND (WiiWare, a channel, the Wii Menu) has
+@@ -600,6 +602,9 @@
+     entries.push_back({0x800000FCu, kCpuClockHz, "__OSClock"});
+     entries.push_back({0x80003140u, ios->version, "IOS version"});
+     entries.push_back({0x80003144u, ios->date, "IOS date"});
++    // The IOS the disc asks for, left by the boot code. A late 2009 SDK's OSInit stops with "This firmware is
++    // an improper version for this SDK" unless the running IOS is the same one and at least as new.
++    entries.push_back({0x80003188u, ios->version, "IOS version the title asks for"});
+     RT_LOG(RT_TAG_OS) << "presenting IOS" << ios->number << std::endl;
+ 
+     if (mem1Size != 0) {

@@ -1,0 +1,260 @@
+--- a/src/platform/gpu/dk.h
++++ b/src/platform/gpu/dk.h
+@@ -251,6 +251,10 @@
+ void efb_copy(uint32_t address, uint32_t width, uint32_t height, const Texture& efb, TextureView& efbView,
+               TextureView& depthView, const DkImageRect& source, const wiinx::gx::CommandProcessor::Memory& memory,
+               uint32_t format, bool opaque, const float taps[3], uint32_t lineStep, const EfbPiece* piece = nullptr);
++// A copy put off (gx_native): the one kept for that address stays what the
++// address is, as if it had been made again. False when there is none.
++bool efb_copy_keep(uint32_t address, uint32_t width, uint32_t height,
++                   const wiinx::gx::CommandProcessor::Memory& memory);
+ // a copy with fewer rows than its texture (`rows`): that piece of it, or of the
+ // picture this frame's other copies have begun around that address
+ void efb_copy_piece(uint32_t address, uint32_t width, uint32_t height, uint32_t rows, const Texture& efb, TextureView& efbView,
+--- a/src/platform/gpu/dk_gx_renderer_switch.cpp
++++ b/src/platform/gpu/dk_gx_renderer_switch.cpp
+@@ -1045,6 +1045,16 @@
+   efb_copy(address, width, height, efb, efbView, depthView, source, memory, format, opaque, taps, lineStep, &piece);
+ }
+ 
++bool efb_copy_keep(uint32_t address, uint32_t width, uint32_t height, const CommandProcessor::Memory& memory) {
++  const auto copy = g_efbCopies.find(copy_key(address, width, height));
++  if (copy == g_efbCopies.end()) {
++    return false;
++  }
++  copy->second->lastUsed = g_frame;
++  copy->second->ram = ram_hash(memory, address, width, height);
++  return true;
++}
++
+ void efb_copy(uint32_t address, uint32_t width, uint32_t height, const Texture& efb, TextureView& efbView,
+               TextureView& depthView, const DkImageRect& source, const CommandProcessor::Memory& memory,
+               uint32_t format, bool opaque, const float taps[3], uint32_t lineStep, const EfbPiece* piece) {
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -332,6 +332,61 @@
+ struct Renderer;
+ void snapshot(Renderer& r, uint32_t draw);  // (below)
+ 
++// A copy of the EFB to a texture (GXCopyTex), as asked.
++struct TexCopy {
++  uint32_t address = 0, format = 0;
++  uint16_t left = 0, top = 0, srcWidth = 0, srcHeight = 0, width = 0, height = 0;
++  bool clear = false, opaque = false, filtered = false;
++  uint8_t vfilter[7] = {};
++};
++void make_copy(const TexCopy& copy);  // (below)
++bool make_copy_of_last(const TexCopy& copy);
++
++// A game may copy its picture to a texture every frame and draw with it only in
++// some moments (a blur, a flash). Super Climax Heroes does, in every fight, and
++// the copy cost the GPU 4 to 6 ms of a 16 ms frame (its testing run 2). So a copy
++// nothing has drawn with for kIdleFrames is put off, and made when a draw is
++// about to read it after all - from the EFB as it then is, the draws since the
++// copy in it, for that one frame; or, by a draw of the next frame before that
++// frame's own copy (that game's blur: the last picture over the new one), from
++// the last frame as it was shown, what was drawn over the copy's picture (its
++// HUD) in it. From then on it is made in its place again until it has been idle
++// as long.
++struct WatchedCopies {
++  static constexpr uint32_t kMost = 4, kIdleFrames = 300;
++  struct Entry {
++    uint32_t address = 0;    // 0: free
++    uint32_t since = 0;      // the frame it was first seen in, or last drawn with
++    uint32_t lastCopy = 0;   // the frame it was last asked for in
++    bool always = false;     // once wanted when it could not be made: never put off
++    bool waiting = false;    // put off in frame lastCopy, not made yet
++    TexCopy copy;
++  } entries[kMost];
++  uint32_t used = 0, putOff = 0, demanded = 0;
++
++  Entry* find(uint32_t address, uint32_t frame) {
++    Entry* oldest = &entries[0];
++    for (Entry& e : entries) {
++      if (e.address == address) {
++        return &e;
++      }
++      if (e.address == 0 || (oldest->address != 0 && e.lastCopy < oldest->lastCopy)) {
++        oldest = &e;
++      }
++    }
++    if (oldest->address != 0 && frame - oldest->lastCopy < kIdleFrames) {
++      return nullptr;  // (more copies than are watched: made as asked)
++    }
++    if (oldest->address == 0) {
++      ++used;
++    }
++    *oldest = Entry{};
++    oldest->address = address;
++    oldest->since = frame;
++    return oldest;
++  }
++};
++
+ // Diagnosis: in a few probe frames late in a run, the EFB saved as small
+ // images at points through the frame (logs/snap_<frame>_<draw>.ppm) - where a
+ // scene appears, and what turns it black, seen rather than guessed.
+@@ -563,6 +618,54 @@
+     }
+   }
+ 
++  WatchedCopies watched;
++
++  // whether the state's TEV stages read texture map `map`
++  bool map_used(uint32_t map) const {
++    const wiinx::gx::TevConfig tev = state.Tev();
++    for (unsigned i = 0; i < tev.stageCount; ++i) {
++      if (tev.stages[i].texMap == map && tev.stages[i].texCoord < tev.texCoordCount) {
++        return true;
++      }
++    }
++    for (unsigned i = 0; i < tev.indStageCount && i < 4; ++i) {
++      if ((tev.indStages[i].texMap & 7u) == map && tev.indStages[i].texCoord < tev.texCoordCount) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Before a batch is sent: a watched copy it draws with is in use, and made now
++  // if it was put off.
++  void watch_batch() {
++    for (uint32_t map = 0; map < 8; ++map) {
++      const uint32_t address = (state.Bp((map < 4 ? 0x94u : 0xB0u) + map) << 5) & 0x1FFFFFFFu;
++      for (WatchedCopies::Entry& e : watched.entries) {
++        if (e.address == 0 || e.address != address || !map_used(map)) {
++          continue;
++        }
++        e.since = frameNumber;
++        if (!e.waiting) {
++          continue;
++        }
++        e.waiting = false;
++        const char* from = "nothing: never put off from here";
++        if (passOpen && framePass && e.lastCopy == frameNumber) {
++          make_copy(e.copy);
++          from = "this frame";
++        } else if (passOpen && framePass && e.lastCopy + 1 == frameNumber && make_copy_of_last(e.copy)) {
++          from = "the last frame";
++        } else {
++          e.always = true;
++        }
++        if (++watched.demanded <= 40) {
++          dk::log("gx-lazycopy: frame %u: 0x%08x drawn with after all: made from %s", frameNumber, e.address, from);
++        }
++      }
++    }
++  }
++
+   // a batch held that will go to the pipe with vertices still to convert
+   bool pending_job() const {
+     return (!batch.deferred.empty() && !batch.indices.empty()) || !batch.segments.empty();
+@@ -575,6 +678,9 @@
+     if (trace) {
+       trace_batch();
+     }
++    if (watched.used != 0) {
++      watch_batch();
++    }
+     if (!batch.segments.empty()) {
+       batch.close_segment();
+     }
+@@ -1571,6 +1677,77 @@
+     return;
+   }
+   r.send_batch();  // what it copies includes every draw before it
++  TexCopy copy;
++  copy.address = address, copy.format = format;
++  copy.left = left, copy.top = top, copy.srcWidth = srcWidth, copy.srcHeight = srcHeight;
++  copy.width = width, copy.height = height;
++  copy.clear = clear, copy.opaque = !r.state.Pixel().efbAlpha, copy.filtered = vfilter != nullptr;
++  if (vfilter) {
++    std::memcpy(copy.vfilter, vfilter, sizeof(copy.vfilter));
++  }
++  // (one that clears the EFB is drawing, whoever reads it; graphics option bit
++  // 24 makes every copy as asked)
++  if (!clear && !(WiinxPortMenuGraphicsOptions && (WiinxPortMenuGraphicsOptions() & 0x1000000u) != 0)) {
++    if (WatchedCopies::Entry* e = r.watched.find(address & 0x1FFFFFFF, r.frameNumber)) {
++      e->waiting = false;
++      e->lastCopy = r.frameNumber;
++      if (!e->always && !r.trace && r.frameNumber - e->since > WatchedCopies::kIdleFrames &&
++          dk::efb_copy_keep(address & 0x1FFFFFFF, width, height, r.memory)) {
++        e->copy = copy;
++        e->waiting = true;
++        if (r.watched.putOff++ == 0) {
++          dk::log("gx-lazycopy: frame %u: 0x%08x %ux%u: nothing draws with it, put off", r.frameNumber, address, width,
++                  height);
++        }
++        return;
++      }
++    }
++  }
++  make_copy(copy);
++}
++
++namespace {
++// The copy the last frame put off, from that frame's display copy: the same
++// picture and what was drawn after it. (the batch before it sent)
++bool make_copy_of_last(const TexCopy& copy) {
++  Renderer& r = renderer();
++  Renderer::Xfb* last = nullptr;
++  for (Renderer::Xfb& slot : r.xfbs) {
++    if (slot.image.block && slot.used == r.copies && r.copies != 0) {
++      last = &slot;
++    }
++  }
++  // (a depth copy, or lines the screen does not show: not in it)
++  if (!last || last->width == 0 || last->height == 0 || copy.clear || (copy.format & 0x10u) != 0 ||
++      r.displayLeft != 0 || r.displayTop != 0 || r.displayWidth != 640 || r.displayHeight != 480 ||
++      copy.left + copy.srcWidth > 640 || copy.top + copy.srcHeight > 480) {
++    return false;
++  }
++  const DkImageRect source{copy.left * last->width / 640u, copy.top * last->height / 480u, 0,
++                           copy.srcWidth * last->width / 640u, copy.srcHeight * last->height / 480u, 1};
++  if (source.width == 0 || source.height == 0) {
++    return false;
++  }
++  pipe_drain();
++  dk::end_pass();
++  dk::gpu_mark(dk::GpuCopies);
++  const float line[3] = {0.0f, 1.0f, 0.0f};
++  dk::efb_copy(copy.address & 0x1FFFFFFF, copy.width, copy.height, last->image, last->view, r.depthView, source,
++               r.memory, copy.format, copy.opaque, line, 1);
++  dk::gpu_mark(dk::GpuScene);
++  reopen(r, false);
++  dk::gx_rebind_all();
++  return true;
++}
++
++// (the batch before it sent)
++void make_copy(const TexCopy& copy) {
++  Renderer& r = renderer();
++  const uint32_t address = copy.address, format = copy.format;
++  const uint16_t left = copy.left, top = copy.top, srcWidth = copy.srcWidth, srcHeight = copy.srcHeight,
++                 width = copy.width, height = copy.height;
++  const bool clear = copy.clear, opaque = copy.opaque;
++  const uint8_t* vfilter = copy.filtered ? copy.vfilter : nullptr;
+   pipe_drain();
+   // The copy reads what the pass drew, so the pass ends first, and reopens on
+   // the same image afterwards - kept, or cleared as the copy asks.
+@@ -1637,10 +1814,10 @@
+   if (rows < height && srcWidth / halved == width && WiinxPortMenuGraphicsOptions &&
+       (WiinxPortMenuGraphicsOptions() & 0x800000u) != 0) {
+     dk::efb_copy_piece(address & 0x1FFFFFFF, width, height, rows, r.efb, r.efbView, r.depthView, source, r.memory, format,
+-                       /*opaque=*/!r.state.Pixel().efbAlpha, taps, lineStep);
++                       opaque, taps, lineStep);
+   } else {
+     dk::efb_copy(address & 0x1FFFFFFF, width, height, r.efb, r.efbView, r.depthView, source, r.memory, format,
+-                 /*opaque=*/!r.state.Pixel().efbAlpha, taps, lineStep);
++                 opaque, taps, lineStep);
+   }
+   dk::gpu_mark(dk::GpuScene);
+   reopen(r, false);
+@@ -1673,6 +1850,7 @@
+ 
+   ++r.frameCopies;
+ }
++}  // namespace
+ 
+ // ---------- the render thread
+ //

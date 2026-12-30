@@ -1,0 +1,17 @@
+--- a/src/platform/os/os_safepoint.cpp
++++ b/src/platform/os/os_safepoint.cpp
+@@ -29,7 +29,14 @@
+ // (os_scheduler.cpp) a game's own interrupt sources; here as a deferred poll
+ extern "C" void WiinxGuestInterruptPoll(CpuContext* ctx, bool deferred) __attribute__((weak));
+ 
++// (a game) registers of a host thread that helps the game's: it runs translated
++// functions beside the scheduler and must leave interrupts to the game's thread
++extern "C" bool WiinxHelperContext(const CpuContext* ctx) __attribute__((weak));
++
+ extern "C" void GuestSafePoint(CpuContext* ctx) {
++    if (WiinxHelperContext && WiinxHelperContext(ctx)) {
++        return;
++    }
+     g_guestSafePointRequest.store(0, std::memory_order_relaxed);
+     static bool active = false;
+     if (active || ctx == nullptr || !OS_HLE_InterruptsEnabled() || VI_HLE_IsAdvancingRetrace()) {

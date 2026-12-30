@@ -1,0 +1,263 @@
+--- a/src/platform/input/native_input_switch.cpp
++++ b/src/platform/input/native_input_switch.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <switch.h>
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstring>
+ 
+@@ -200,6 +201,44 @@
+     return out;
+ }
+ 
++// A Joy-Con pair with one half connected: a single Joy-Con that joined without
++// the controller screen (HID joins a new one as half of a pair). Its player
++// holds it sideways like any other, until the other half comes.
++Style lone_half(const PadState& pad, Style style) {
++    if (style == Style::JoyConPair) {
++        const bool left = pad.attributes & HidNpadAttribute_IsLeftConnected;
++        const bool right = pad.attributes & HidNpadAttribute_IsRightConnected;
++        if (left != right) {
++            return left ? Style::JoyConLeft : Style::JoyConRight;
++        }
++    }
++    return style;
++}
++
++// ... and HID turns the stick of a single Joy-Con only, not of half a pair: a
++// quarter to the left for a left one, to the right for a right one, the
++// stick's own "buttons" with it.
++uint64_t turn_lone_half(Style style, uint64_t held, HidAnalogStickState& stick) {
++    const HidAnalogStickState from = stick;
++    const bool left = style == Style::JoyConLeft;
++    stick.x = left ? -from.y : from.y;
++    stick.y = left ? from.x : -from.x;
++    // (clockwise from the left, the order of a quarter turn to the right)
++    const uint64_t ring[2][4] = {
++        {HidNpadButton_StickLLeft, HidNpadButton_StickLUp, HidNpadButton_StickLRight, HidNpadButton_StickLDown},
++        {HidNpadButton_StickRLeft, HidNpadButton_StickRUp, HidNpadButton_StickRRight, HidNpadButton_StickRDown}};
++    uint64_t out = held;
++    for (const uint64_t bit : ring[left ? 0 : 1]) {
++        out &= ~bit;
++    }
++    for (int i = 0; i < 4; ++i) {
++        if (held & ring[left ? 0 : 1][i]) {
++            out |= ring[left ? 0 : 1][(i + (left ? 3 : 1)) % 4];
++        }
++    }
++    return out;
++}
++
+ const char* style_name(Style style) {
+     switch (style) {
+     case Style::Handheld: return "handheld";
+@@ -212,16 +251,19 @@
+     }
+ }
+ 
+-// The system's controller screen: pairing Joy-Cons taken off the console,
+-// a controller per player, one Joy-Con each sideways. Blocks while it shows.
+-// `players` 1: the game lost every controller, any one will do (handheld
+-// too); more: the player asked for it in the menu (WiinxPortMenuControllers).
++// The system's controller screen, for one player or two, each with a Pro
++// Controller, a pair of Joy-Cons or one Joy-Con sideways. Blocks while it
++// shows. Not its single mode, which takes one player only: it was that until
++// 1.0, and a second player could not join with the Joy-Cons just taken off.
++// (No least number of players: closed with B it leaves everything as it was,
++// also with the Joy-Cons put back on the console.)
+ void show_controllers(int players) {
+     HidLaControllerSupportArg arg;
+     hidLaCreateControllerSupportArg(&arg);
+-    arg.hdr.player_count_min = 1;
++    arg.hdr.player_count_min = 0;
+     arg.hdr.player_count_max = static_cast<s8>(players);
+-    arg.hdr.enable_single_mode = players == 1 ? 1 : 0;
++    arg.hdr.enable_single_mode = 0;
++    arg.hdr.enable_permit_joy_dual = 1;
+     HidLaControllerSupportResultInfo result{};
+     const Result rc = hidLaShowControllerSupport(&result, &arg);
+     char line[128];
+@@ -230,6 +272,53 @@
+     SwitchBootLogExternal(line);
+ }
+ 
++// When the system's controller screen shows, once a read, with whether any
++// controller is connected and whether the Joy-Cons are on the console:
++// - they were taken off it: who plays with which is to be chosen. Not when the
++//   console was docked instead, with another controller to go on with;
++// - every controller gone for a second (switched off, docked with the
++//   Joy-Cons on): Joy-Cons are not given back to player 1 by themselves, and
++//   the game waited for a controller that never came;
++// - the menu asked for it.
++void watch_controllers(bool any, bool handheld) {
++    static bool seenOne = false, wasHandheld = false;
++    static uint64_t lostSince = 0, takenOffAt = 0;
++    const uint64_t now = armGetSystemTick();
++    const auto past = [now](uint64_t since, uint64_t ms) { return since != 0 && armTicksToNs(now - since) > ms * 1000000ull; };
++    if (handheld) {
++        takenOffAt = 0;  // (put back at once: a loose rail)
++    } else if (wasHandheld) {
++        takenOffAt = now;
++    }
++    wasHandheld = handheld;
++    if (any) {
++        seenOne = true;
++        lostSince = 0;
++    } else if (seenOne && lostSince == 0) {
++        lostSince = now;
++    }
++    int players = 0;
++    if (past(takenOffAt, 700)) {
++        // (the time for the Joy-Cons to join by radio, and for a dock to show)
++        takenOffAt = 0;
++        if (appletGetOperationMode() == AppletOperationMode_Handheld) {
++            SwitchBootLogExternal("[input] Joy-Cons taken off the console: the controller screen");
++            players = 2;
++        }
++    }
++    if (players == 0 && past(lostSince, 1000)) {
++        SwitchBootLogExternal("[input] no controller for a second: the controller screen");
++        players = 2;
++    }
++    if (WiinxPortMenuControllers) {
++        players = std::max(players, WiinxPortMenuControllers());
++    }
++    if (players > 0) {
++        show_controllers(players);
++        lostSince = takenOffAt = 0;
++    }
++}
++
+ const State kNone{};
+ 
+ } // namespace
+@@ -249,14 +338,45 @@
+     hidInitializeTouchScreen();
+ }
+ 
+-void update() {
++static void initialize_once() {
+     static bool initialized;
+ 
+-    // (set up at the first frame's read: nothing calls initialize() before)
++    // (set up at the first read: nothing calls initialize() before)
+     if (!initialized) {
+         initialized = true;
+         initialize();
+     }
++}
++
++// The pads for a start menu, before the game: every player's buttons together,
++// one Joy-Con's under the names of a whole controller, and the controller
++// screen when it is due. On the thread that calls update() later, or before it.
++extern "C" uint64_t WiinxStartMenuPads() {
++    initialize_once();
++    uint64_t heldAll = 0;
++    bool any = false, handheld = false;
++    for (Slot& slot : g_slots) {
++        padUpdate(&slot.pad);
++        const Style whole = style_of(padIsConnected(&slot.pad) ? padGetStyleSet(&slot.pad) : 0);
++        if (whole == Style::None) {
++            continue;
++        }
++        any = true;
++        handheld = handheld || whole == Style::Handheld;
++        uint64_t held = padGetButtons(&slot.pad);
++        const Style style = lone_half(slot.pad, whole);
++        if (style != whole) {
++            HidAnalogStickState stick{};
++            held = turn_lone_half(style, held, stick);
++        }
++        heldAll |= sideways_buttons(style, held);
++    }
++    watch_controllers(any, handheld);
++    return heldAll;
++}
++
++void update() {
++    initialize_once();
+     uint64_t heldAll = 0;  // every pad's buttons as pressed, for the port menu
+     for (int player = 0; player < kPlayers; player++) {
+         Slot& slot = g_slots[player];
+@@ -264,23 +384,33 @@
+ 
+         padUpdate(&slot.pad);
+         uint32_t tags = padIsConnected(&slot.pad) ? padGetStyleSet(&slot.pad) : 0;
+-        if (tags != slot.style_tags) {
++        const Style whole = style_of(tags);
++        const Style style = lone_half(slot.pad, whole);
++        if (tags != slot.style_tags || style != slot.state.style) {
++            const bool devices = tags != slot.style_tags;
+             slot.style_tags = tags;
+-            slot.state.style = style_of(tags);
++            slot.state.style = whole;  // (what its sensors and motors are asked for as)
++            if (devices) {
++                start_devices(player, slot);
++            }
++            slot.state.style = style;
+             {
+                 char line[96];
+                 std::snprintf(line, sizeof(line), "[input] player %d: %s", player + 1, style_name(slot.state.style));
+                 SwitchBootLogExternal(line);
+             }
+-            start_devices(player, slot);
+         }
+         if (slot.state.style == Style::None) {
+             slot.state = State{};
+             continue;
+         }
+-        uint64_t held = sideways_buttons(slot.state.style, padGetButtons(&slot.pad));
++        uint64_t held = padGetButtons(&slot.pad);
+         HidAnalogStickState left = padGetStickPos(&slot.pad, 0);
+         HidAnalogStickState right = padGetStickPos(&slot.pad, 1);
++        if (style != whole) {
++            held = turn_lone_half(style, held, style == Style::JoyConLeft ? left : right);
++        }
++        held = sideways_buttons(style, held);
+         if (slot.state.style == Style::JoyConRight) {
+             left = right;  // (its one stick is the player's only stick)
+             right = HidAnalogStickState{};
+@@ -324,37 +454,11 @@
+         }
+     }
+ 
+-    // Every controller gone for a second (Joy-Cons taken off the console, a
+-    // controller switched off): the system's controller screen, as a Switch
+-    // game shows it - Joy-Cons taken off are not given back to player 1 by
+-    // themselves, and the game waited for a controller that never came. And
+-    // the menu's own request, for setting up two players or more.
+-    {
+-        static bool seenOne = false;
+-        static uint64_t lostSince = 0;
+-        bool any = false;
+-        for (const Slot& slot : g_slots) {
+-            any = any || slot.state.style != Style::None;
+-        }
+-        const uint64_t now = armGetSystemTick();
+-        if (any) {
+-            seenOne = true;
+-            lostSince = 0;
+-        } else if (seenOne) {
+-            if (lostSince == 0) {
+-                lostSince = now;
+-            } else if (armTicksToNs(now - lostSince) > 1000000000ull) {
+-                SwitchBootLogExternal("[input] no controller for a second: the controller screen");
+-                show_controllers(1);
+-                lostSince = 0;
+-            }
+-        }
+-        if (WiinxPortMenuControllers) {
+-            if (const int players = WiinxPortMenuControllers(); players > 0) {
+-                show_controllers(players);
+-            }
+-        }
++    bool any = false;
++    for (const Slot& slot : g_slots) {
++        any = any || slot.state.style != Style::None;
+     }
++    watch_controllers(any, g_slots[0].state.style == Style::Handheld);
+ 
+     // The port menu open, or its buttons not let go yet: the game reads no
+     // buttons and centred sticks (the style stays, so no pad seems unplugged).

@@ -1,0 +1,164 @@
+--- a/src/platform/gpu/custom_textures_switch.cpp
++++ b/src/platform/gpu/custom_textures_switch.cpp
+@@ -49,6 +49,7 @@
+     std::string path;  // a PNG; empty: in textures.pak, at `offset`
+     uint64_t offset = 0;
+     uint32_t size = 0;
++    uint8_t pak = 0;  // (which of g_paks)
+     uint16_t width = 0, height = 0, levels = 0;
+     std::shared_ptr<const Image> image;
+     bool queued = false, broken = false;
+@@ -67,7 +68,8 @@
+     bool started = false;
+     std::unordered_set<std::string> shown, replaced;  // (lock)
+ } g_pack;
+-FILE* g_pak = nullptr;  // (opened by the render thread before the worker starts, then the worker's)
++// the chosen game's own pack, then textures.pak for what that one leaves out
++FILE* g_paks[2] = {};  // (opened by the render thread before the worker starts, then the worker's)
+ 
+ std::atomic<bool> g_load{false};
+ std::atomic<bool> g_prefetch{false};
+@@ -219,10 +221,26 @@
+ 
+ size_t Bc7Size(uint32_t width, uint32_t height) { return size_t((width + 3) / 4) * ((height + 3) / 4) * 16; }
+ 
++// Is there a picture for this name already? Its own, or one of the wildcards
++// Name() would find: a pack opened first is never overruled by a later one.
++bool Covered(const std::unordered_map<std::string, Entry>& found, const std::string& name) {
++    if (found.count(name)) {
++        return true;
++    }
++    // tex1_WxH[_m]_<picture>[_<palette>]_<format>
++    const size_t format = name.rfind('_');
++    const size_t palette = format == std::string::npos || format == 0 ? std::string::npos : name.rfind('_', format - 1);
++    const size_t picture = palette == std::string::npos || palette == 0 ? std::string::npos : name.rfind('_', palette - 1);
++    if (picture == std::string::npos || format - palette != 17 || palette - picture != 17) {
++        return false;  // (no palette)
++    }
++    return found.count(name.substr(0, picture + 1) + "$" + name.substr(palette)) != 0 ||
++           found.count(name.substr(0, palette + 1) + "$" + name.substr(format)) != 0;
++}
++
+ // The index, before any texture is asked for: a few hundred KB.
+-void OpenPak() {
+-    const char* chosen = WiinxTexturePackName != nullptr ? WiinxTexturePackName() : nullptr;
+-    const std::string path = std::string(WIINX_GAME_PATH("")) + (chosen != nullptr ? chosen : "textures.pak");
++void OpenPak(int which, const char* chosen, std::unordered_map<std::string, Entry>& found) {
++    const std::string path = std::string(WIINX_GAME_PATH("")) + chosen;
+     FILE* file = std::fopen(path.c_str(), "rb");
+     if (!file) {
+         Log("no " + path);
+@@ -246,8 +264,8 @@
+         std::fclose(file);
+         return;
+     }
+-    std::unordered_map<std::string, Entry> found;
+-    found.reserve(names.size());
++    std::unordered_map<std::string, Entry> fresh;  // (apart: only an earlier pack goes before these)
++    fresh.reserve(names.size());
+     for (PakName& name : names) {
+         name.text[sizeof(name.text) - 1] = '\0';
+         if (name.image >= images.size()) {
+@@ -262,29 +280,43 @@
+             image.offset + image.size > length) {
+             continue;
+         }
+-        Entry& entry = found[name.text];
++        if (Covered(found, name.text)) {
++            continue;
++        }
++        Entry& entry = fresh[name.text];
++        entry.pak = static_cast<uint8_t>(which);
+         entry.offset = image.offset;
+         entry.size = image.size;
+         entry.width = image.width;
+         entry.height = image.height;
+         entry.levels = image.levels;
+     }
+-    g_pak = file;
+-    Log(std::to_string(found.size()) + " HD textures in " + path);
++    g_paks[which] = file;
++    Log(std::to_string(fresh.size()) + (which == 0 ? " HD textures in " : " more HD textures in ") + path);
++    found.merge(fresh);
++}
++
++void OpenPaks() {
++    std::unordered_map<std::string, Entry> found;
++    const char* chosen = WiinxTexturePackName != nullptr ? WiinxTexturePackName() : nullptr;
++    OpenPak(0, chosen != nullptr ? chosen : "textures.pak", found);
++    if (chosen != nullptr && std::strcmp(chosen, "textures.pak") != 0) {
++        OpenPak(1, "textures.pak", found);
++    }
+     std::lock_guard<std::mutex> held(g_pack.lock);
+     g_pack.files = std::move(found);
+     g_pack.scanned = true;
+ }
+ 
+-std::shared_ptr<const Image> LoadFromPak(uint64_t offset, uint32_t size, uint32_t width, uint32_t height, uint32_t levels) {
++std::shared_ptr<const Image> LoadFromPak(FILE* pak, uint64_t offset, uint32_t size, uint32_t width, uint32_t height, uint32_t levels) {
+     auto image = std::make_shared<Image>();
+     image->rgba.resize(size);
+     image->width = width;
+     image->height = height;
+     image->levels = levels;
+     image->bc7 = true;
+-    if (!g_pak || std::fseek(g_pak, static_cast<long>(offset), SEEK_SET) != 0 ||
+-        std::fread(image->rgba.data(), 1, size, g_pak) != size) {
++    if (!pak || std::fseek(pak, static_cast<long>(offset), SEEK_SET) != 0 ||
++        std::fread(image->rgba.data(), 1, size, pak) != size) {
+         return nullptr;
+     }
+     return image;
+@@ -336,7 +368,7 @@
+             // (textures.pak in its own order: one read after another)
+             std::vector<std::pair<uint64_t, std::string>> order;
+             for (const auto& [name, entry] : g_pack.files) {
+-                order.emplace_back(entry.offset, name);
++                order.emplace_back(uint64_t(entry.pak) << 40 | entry.offset, name);
+             }
+             std::sort(order.begin(), order.end());
+             for (auto& [offset, name] : order) {
+@@ -364,12 +396,13 @@
+         const std::string path = it->second.path.empty() ? "textures.pak: " + name : it->second.path;
+         const bool packed = it->second.path.empty();
+         const uint64_t offset = it->second.offset;
++        FILE* const pak = g_paks[it->second.pak];
+         const uint32_t size = it->second.size, width = it->second.width, height = it->second.height,
+                        levels = it->second.levels;
+         held.unlock();
+         std::shared_ptr<const Image> image;
+         try {
+-            image = packed ? LoadFromPak(offset, size, width, height, levels) : Load(path);
++            image = packed ? LoadFromPak(pak, offset, size, width, height, levels) : Load(path);
+         } catch (const std::bad_alloc&) {
+             image = nullptr;
+         }
+@@ -414,7 +447,7 @@
+     const bool was = g_prefetch.exchange(load && prefetch);
+     if (load && !g_startedThread) {
+         g_startedThread = true;
+-        OpenPak();
++        OpenPaks();
+         static std::thread worker(Worker);  // (kept for the run: libnx has no detach)
+         (void)worker;
+     } else if (load && prefetch && !was) {
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -96,6 +96,9 @@
+ 
+ // (cpu/guest_slow_access.cpp) where a store to the gather pipe goes, and up to where
+ extern "C" __attribute__((visibility("hidden"))) uint8_t* wiinx_fifo_window[2];
++// frames whose logic took more than a retrace of processor time, since the start
++extern "C" std::atomic<uint32_t> g_wiinxBusyFrames;
++std::atomic<uint32_t> g_wiinxBusyFrames{0};
+ 
+ namespace dol::gx_native {
+ namespace {
+@@ -2389,6 +2392,7 @@
+     }
+     if (ticks_us(took) > 16000) {
+       g_timing.gameOver.fetch_add(1, std::memory_order_relaxed);
++      g_wiinxBusyFrames.fetch_add(1, std::memory_order_relaxed);
+     }
+   }
+   before = ticks;

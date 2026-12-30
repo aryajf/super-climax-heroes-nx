@@ -1,0 +1,14 @@
+diff --git a/src/input/kpad.cpp b/src/input/kpad.cpp
+--- a/src/input/kpad.cpp
++++ b/src/input/kpad.cpp
+@@ -248,7 +248,9 @@
+ #if defined(__SWITCH__)
+     {   // whether the game reads input through here at all, and what it gets:
+         // the first read, then every 600, and every change of the held buttons
+-        static uint32_t reads = 0, lastHold = 0;
++        static uint32_t reads = 0;
++        static std::array<uint32_t, 4> lastHolds{};  // one a channel: shared, two players logged two lines a frame
++        uint32_t& lastHold = lastHolds[chan % lastHolds.size()];
+         const uint32_t hold = have ? sample.hold : 0;
+         if (reads++ % 600 == 0 || hold != lastHold) {
+             lastHold = hold;

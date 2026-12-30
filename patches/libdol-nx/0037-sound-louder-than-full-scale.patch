@@ -1,0 +1,122 @@
+--- /dev/null
++++ b/src/platform/audio/ax_limiter.h
+@@ -0,0 +1,67 @@
++#pragma once
++// Keeps the main mix inside 16 bits without cutting its peaks off.
++//
++// The DSP clamps the sum of all voices. A Wii game whose scene adds up to more
++// than full scale (many explosions at once) is a row of flat tops then, heard as
++// crackling. This looks one block (32 samples, 1 ms) ahead and turns the volume
++// down just before such a peak and slowly up again after it. Below full scale
++// nothing changes: the samples are the same ones, one block later.
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++
++class AxLimiter {
++public:
++    static constexpr uint32_t kBlock = 32;
++
++    void Reset() { *this = AxLimiter{}; }
++
++    // `count` is a multiple of kBlock. Reads wide samples, leaves samples within +-kCeiling.
++    void Run(int64_t* left, int64_t* right, uint32_t count) {
++        for (uint32_t at = 0; at + kBlock <= count; at += kBlock) {
++            Block(left + at, right + at);
++        }
++    }
++
++private:
++    static constexpr float kCeiling = 32600.0f;
++    static constexpr float kRelease = 1.0f / 160.0f;  // of the way back a block: about 160 ms
++
++    void Block(int64_t* left, int64_t* right) {
++        int64_t peak = 0;
++        for (uint32_t i = 0; i < kBlock; ++i) {
++            peak = std::max({peak, left[i] < 0 ? -left[i] : left[i], right[i] < 0 ? -right[i] : right[i]});
++        }
++        const float needed = peak > 32767 ? kCeiling / static_cast<float>(peak) : 1.0f;
++        // The end of the held block may be no louder than that block and the next one allow.
++        float end = m_gain + (1.0f - m_gain) * kRelease;
++        if (end > 0.9995f) {
++            end = 1.0f;
++        }
++        end = std::min({end, m_heldNeeds, needed});
++        const float step = (end - m_gain) / static_cast<float>(kBlock);
++        const bool untouched = m_gain == 1.0f && end == 1.0f;
++        for (uint32_t i = 0; i < kBlock; ++i) {
++            const int64_t l = m_left[i], r = m_right[i];
++            m_left[i] = left[i];
++            m_right[i] = right[i];
++            if (untouched) {
++                left[i] = l;
++                right[i] = r;
++            } else {
++                const float gain = m_gain + step * static_cast<float>(i + 1);
++                left[i] = static_cast<int64_t>(static_cast<float>(l) * gain);
++                right[i] = static_cast<int64_t>(static_cast<float>(r) * gain);
++            }
++        }
++        m_gain = end;
++        m_heldNeeds = needed;
++    }
++
++    std::array<int64_t, kBlock> m_left{}, m_right{};
++    float m_gain = 1.0f;       // at the end of the last block given out
++    float m_heldNeeds = 1.0f;  // what the held block allows
++};
+--- a/src/platform/audio/ax_mix.cpp
++++ b/src/platform/audio/ax_mix.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "abi_bridge.h"
+ #include "audio_backend.h"
++#include "ax_limiter.h"
+ #include "ax_mix_kernels.h"
+ #include "isa/big_endian.h"
+ #include "memory.h"
+@@ -93,6 +94,7 @@
+         m_toDspBusy = false;
+         m_cpuMails.clear();
+         m_compressorPos = 0;
++        m_limiter.Reset();
+         m_deferredResumeCallbacks = 0;
+         // Both layouts are re-derived from the ucode CRC by ConfigureFromTask;
+         // until one arrives, the PB layout is detected per parameter block and
+@@ -116,6 +118,7 @@
+         m_cpuMails.clear();
+         m_lastCpuMail = 0;
+         m_compressorPos = 0;
++        m_limiter.Reset();
+         m_deferredResumeCallbacks = 0;
+         m_ucodeCrc = 0;
+     }
+@@ -1256,9 +1259,15 @@
+                                 m_bus[kBusAuxCL].data(), kAxSamplesPerFrame);
+         }
+         std::array<int16_t, kAxSamplesPerFrame * 2> pcm{};
++        std::array<int64_t, kAxSamplesPerFrame> wideLeft, wideRight;
+         for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
+-            const int16_t left = ClampS16((static_cast<int64_t>(m_bus[kBusMainL][i]) * ramp[i]) >> 15);
+-            const int16_t right = ClampS16((static_cast<int64_t>(m_bus[kBusMainR][i]) * ramp[i]) >> 15);
++            wideLeft[i] = (static_cast<int64_t>(m_bus[kBusMainL][i]) * ramp[i]) >> 15;
++            wideRight[i] = (static_cast<int64_t>(m_bus[kBusMainR][i]) * ramp[i]) >> 15;
++        }
++        m_limiter.Run(wideLeft.data(), wideRight.data(), kAxSamplesPerFrame);
++        for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
++            const int16_t left = ClampS16(wideLeft[i]);
++            const int16_t right = ClampS16(wideRight[i]);
+             // OUTPUT is destructive on the DSP: the main buses are left holding the ramped,
+             // clamped result (not the wide accumulator) so any mixing after it sees that value.
+             m_bus[kBusMainL][i] = left;
+@@ -1432,6 +1441,7 @@
+     std::deque<uint32_t> m_cpuMails;
+     uint32_t m_lastCpuMail = 0;
+     uint32_t m_compressorPos = 0;
++    AxLimiter m_limiter;  // (mix worker)
+     uint32_t m_deferredResumeCallbacks = 0;
+     uint32_t m_ucodeCrc = 0;
+     PBLayout m_pbLayout = PBLayout::Unknown;

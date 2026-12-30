@@ -1,0 +1,57 @@
+# Data game: build dari disc milik sendiri, tidak pernah di-commit
+*.iso
+*.rvz
+*.wbfs
+*.wia
+*.gcz
+*.ciso
+*.wad
+*.dol
+/disc/
+
+# Tekstur HD dan hasil konversinya
+/TEXTURES_HD/
+/MODS/
+/textures/
+*.pak
+*.pack
+
+# Kode hasil terjemahan dan hasil build yang memuatnya
+generated/
+lean_orig/
+functions.map
+build/
+build-*/
+/output/
+*.nro
+*.elf
+*.nacp
+*.nso
+*.nsp
+*.o
+*.a
+sch_seed.pack
+native_bindings.cpp
+wiinx_bindings.cpp
+guest_globals.cpp
+
+# Aset yang dibuat skrip dari assets/
+switch/super-climax-heroes-nx/icon.jpg
+switch/super-climax-heroes-nx/splash.rgba
+switch/super-climax-heroes-nx/cacert.pem
+switch/super-climax-heroes-nx/native/*_menu_font.inc
+switch/super-climax-heroes-nx/native/*_menu_art.bin
+
+# Rahasia
+update.ini
+github.txt
+*.token
+.env
+
+# Log dan hasil uji
+/testing_logs/
+*.log
+
+__pycache__/
+Thumbs.db
+desktop.ini

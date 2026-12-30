@@ -1,0 +1,694 @@
+--- a/src/platform/gpu/dk.h
++++ b/src/platform/gpu/dk.h
+@@ -60,6 +60,13 @@
+ // (destroy() uses it: draws recorded this frame may still read what it held).
+ void retire(DkMemBlock block);
+ void release_retired(uint32_t frame);
++// the same for a part of the images' shared blocks
++void retire_pooled(DkMemBlock block, uint32_t offset, uint32_t bytes);
++// (dk_resources_switch.cpp) that part free again; the shared blocks made ahead,
++// and destroyed
++void image_pool_free(DkMemBlock block, uint32_t offset, uint32_t bytes);
++void image_pool_reserve(uint32_t blocks);
++void image_pool_destroy();
+ // everything submitted done
+ void wait_idle();
+ // (the layer's own: the writes' command buffer, and its submission)
+@@ -96,9 +103,15 @@
+ struct Texture {
+   DkImage image{};
+   DkMemBlock block = nullptr; // null for the screen's images
++  // its part of a block it shares with others (create_texture); 0 bytes: the
++  // block is its own
++  uint32_t pooled_at = 0, pooled_bytes = 0;
+   DkImageFormat format = DkImageFormat_None;
+   DkImageType type = DkImageType_2D;
+   uint32_t width = 0, height = 0, layers = 1, mip_levels = 1, samples = 1;
++  // as made: what texture coordinates count in. `width` and `height` can be set
++  // to the part in use (the EFB's, the screen's: 1280x720 of 1920x1080)
++  uint32_t image_width = 0, image_height = 0;
+ };
+ 
+ Texture create_texture(DkImageFormat format, uint32_t width, uint32_t height, uint32_t layers = 1,
+@@ -108,6 +121,9 @@
+ // texels into one mip of a texture, through staging; bytes_per_row 0 is tight
+ void write_texture(const Texture& texture, uint32_t mip, uint32_t x, uint32_t y, uint32_t layer, uint32_t width,
+                    uint32_t height, const void* data, uint32_t size, uint32_t bytes_per_row = 0);
++// every level of a texture at once, tight, one after another in `data`: one
++// piece of staging and one barrier each side rather than those for each level
++void write_levels(const Texture& texture, uint32_t levels, const void* data, uint32_t size);
+ 
+ struct TextureView {
+   const Texture* texture = nullptr;
+@@ -269,6 +285,12 @@
+ bool post_present(TextureView& from, uint32_t width, uint32_t height, uint32_t imageWidth, uint32_t imageHeight,
+                   TextureView& to, uint32_t toWidth, uint32_t toHeight, uint32_t toX = 0);
+ 
++// `source` of `from` (a view of `image`) over `target` of `to`, an image drawn
++// into, filtered. False when it cannot be drawn: the caller then blits. Outside
++// a pass.
++bool draw_picture(const Texture& image, TextureView& from, const DkImageRect& source, TextureView& to,
++                  const DkImageRect& target);
++
+ // `from` stretched over `width` x `height` at (x, y) of `to` (`toWidth` x
+ // `toHeight`), blended at `opacity` (an overlay fading out). Outside a pass.
+ bool blend_picture(TextureView& from, TextureView& to, uint32_t toWidth, uint32_t toHeight, int32_t x, int32_t y,
+--- a/src/platform/gpu/dk_device_switch.cpp
++++ b/src/platform/gpu/dk_device_switch.cpp
+@@ -81,6 +81,7 @@
+   // those draws read.
+   std::vector<DkMemBlock> retired_blocks[kFrames];
+   std::vector<uint32_t> retired_images[kFrames], retired_samplers[kFrames];
++  std::vector<Allocation> retired_pooled[kFrames];
+ } g;
+ 
+ bool ring_make(FrameRing& ring, uint32_t size) {
+@@ -193,6 +194,7 @@
+   shutdown_shaders();
+   for (uint32_t f = 0; f < kFrames; ++f)
+     release_retired(f);  // the queue is idle: everything retired can go
++  image_pool_destroy();
+   if (g.commands)
+     dkCmdBufDestroy(g.commands);
+   if (g.transfer)
+@@ -324,7 +326,14 @@
+     g.retired_blocks[g.frame].push_back(block);
+ }
+ 
++void retire_pooled(DkMemBlock block, uint32_t offset, uint32_t bytes) {
++  g.retired_pooled[g.frame].push_back(Allocation{block, offset, bytes});
++}
++
+ void release_retired(uint32_t frame) {
++  for (const Allocation& part : g.retired_pooled[frame])
++    image_pool_free(part.block, part.offset, part.size);
++  g.retired_pooled[frame].clear();
+   for (DkMemBlock block : g.retired_blocks[frame])
+     dkMemBlockDestroy(block);
+   g.retired_blocks[frame].clear();
+--- a/src/platform/gpu/dk_gx_renderer_switch.cpp
++++ b/src/platform/gpu/dk_gx_renderer_switch.cpp
+@@ -27,6 +27,7 @@
+ #include "wiinx/format/gx/vertex_stream.hpp"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ #include <memory>
+ #include <type_traits>
+@@ -443,6 +444,9 @@
+ // 48 MB, and a new scene can ask for dozens at once.
+ size_t g_customUploaded = 0;
+ constexpr size_t kCustomUploadBudget = 24u * 1024 * 1024;
++// (pictures for textures already on the screen as the game's own: a few a frame.
++// All those the reading thread had ready went in one frame, up to the 24 MB.)
++constexpr size_t kLateUploadBudget = 3u * 1024 * 1024;
+ 
+ // the custom picture in the texture's place: its own size, mip levels made by
+ // halving when the game's had them
+@@ -459,13 +463,7 @@
+     destroy(slot.texture);
+     slot.texture = texture;
+     slot.view = make_view(slot.texture);
+-    size_t offset = 0;
+-    for (uint32_t mip = 0; mip < image.levels; ++mip) {
+-      const uint32_t w = std::max(image.width >> mip, 1u), h = std::max(image.height >> mip, 1u);
+-      const uint32_t bytes = (w + 3) / 4 * ((h + 3) / 4) * 16;
+-      write_texture(slot.texture, mip, 0, 0, 0, w, h, image.rgba.data() + offset, bytes, 0);
+-      offset += bytes;
+-    }
++    write_levels(slot.texture, image.levels, image.rgba.data(), static_cast<uint32_t>(image.rgba.size()));
+     g_customUploaded += image.rgba.size();
+     ++g_texEpoch;  // (the views remembered this frame: g_texMemo)
+     return true;
+@@ -514,7 +512,7 @@
+ 
+ // a texture still waiting for its custom picture takes it once it is decoded
+ void apply_custom(CachedTexture& slot) {
+-  if (!slot.customWaiting) {
++  if (!slot.customWaiting || g_customUploaded > kLateUploadBudget) {
+     return;
+   }
+   if (const auto image = ::custom_textures::Find(slot.custom); image && upload_custom(slot, *image)) {
+@@ -632,6 +630,41 @@
+   if (full == 0) {
+     full = whole();
+   }
++  // (the pack's index is read before the first texture is looked up in it)
++  static const bool configured = [] {
++    ::custom_textures::Configure((graphics_options() & 0x4000u) != 0, (graphics_options() & 0x8000u) != 0);
++    return true;
++  }();
++  (void)configured;
++  // The HD picture first: when it is in memory already the game's own is neither
++  // decoded nor sent, only to be thrown away the same frame.
++  std::string custom;
++  if (::custom_textures::Enabled()) {
++    custom = ::custom_textures::Name(data, TextureDataSize(map.format, map.width, map.height, 1), map.width, map.height,
++                                     static_cast<uint32_t>(map.format), map.mips > 1, tlut, load.entries);
++    if (!custom.empty()) {
++      if (const auto image = ::custom_textures::Find(custom)) {
++        if (!slot) {
++          slot = std::make_unique<CachedTexture>();
++        }
++        slot->mipmapped = map.mips > 1;
++        if (upload_custom(*slot, *image)) {
++          slot->lastUsed = g_frame;
++          slot->contents = contents;
++          slot->full = full;
++          slot->checkedInvalidation = invalidation;
++          slot->checkedFrame = slot->fullFrame = g_frame;
++          slot->unchanged = 0;
++          slot->custom = std::move(custom);
++          slot->customWaiting = false;
++          return &slot->view;
++        }
++        if (!slot->texture.block) {
++          slot.reset();
++        }
++      }
++    }
++  }
+   const std::vector<uint8_t> rgba =
+       IsPaletted(map.format)
+           ? DecodeTexturePalette(map.format, map.width, map.height, map.mips, data, size, map.tlutFormat, load.entries,
+@@ -661,35 +694,15 @@
+   }
+   slot->lastUsed = g_frame;
+   // each level after the last, each half the one before
+-  size_t offset = 0;
+-  uint32_t w = map.width, h = map.height;
+-  for (uint32_t mip = 0; mip < map.mips; ++mip) {
+-    const uint32_t bytes = w * h * 4;
+-    write_texture(slot->texture, mip, 0, 0, 0, w, h, rgba.data() + offset, bytes, 0);
+-    offset += bytes;
+-    w = w > 1 ? w / 2 : 1;
+-    h = h > 1 ? h / 2 : 1;
+-  }
++  write_levels(slot->texture, map.mips, rgba.data(), static_cast<uint32_t>(rgba.size()));
+   slot->contents = contents;
+   slot->full = full;
+   slot->checkedInvalidation = invalidation;
+   slot->checkedFrame = slot->fullFrame = g_frame;
+   slot->unchanged = 0;
+-  slot->custom.clear();
+-  slot->customWaiting = false;
+-  // (the pack's index is read before the first texture is looked up in it)
+-  static const bool configured = [] {
+-    ::custom_textures::Configure((graphics_options() & 0x4000u) != 0, (graphics_options() & 0x8000u) != 0);
+-    return true;
+-  }();
+-  (void)configured;
+-  if (::custom_textures::Enabled()) {
+-    slot->custom = ::custom_textures::Name(data, TextureDataSize(map.format, map.width, map.height, 1), map.width, map.height,
+-                                    static_cast<uint32_t>(map.format), map.mips > 1, tlut, load.entries);
+-    slot->customWaiting = !slot->custom.empty();
+-    slot->mipmapped = map.mips > 1;
+-    apply_custom(*slot);
+-  }
++  slot->custom = std::move(custom);
++  slot->customWaiting = !slot->custom.empty();
++  slot->mipmapped = map.mips > 1;
+   return &slot->view;
+ }
+ 
+@@ -991,6 +1004,35 @@
+ }
+ )";
+ 
++// The colour copies nearly every game makes - the screen into an RGB565 or RGBA8
++// picture, no smaller than an eighth of it - without loops: the same box and the
++// same vertical taps through the sampler's own filter, two texels a tap. The
++// loops above took 4.7 to 7 ms of a 720p frame's GPU time for one 320x240 copy
++// (super-climax-heroes-nx testing run 3): a thousand instructions a texel.
++constexpr char kCopyFastFragment[] = R"(#version 460
++layout (location = 0) out vec4 outColor;
++layout (binding = 0) uniform sampler2D efb;
++layout (std140, binding = 0) uniform Copy {
++    vec4 first;   // the source's left, top, and its pixels a texel, across and down
++    vec4 spread;  // the taps' distance from the texel's middle, across and down (pixels); one pixel: 1 / image width, height
++    vec4 range;   // the middles of the source's outermost pixels: left, top, right, bottom
++    vec4 levels;  // steps a channel has (31 63 31 for RGB565); alpha: 0 full, else its steps
++};
++vec4 at(vec2 p) { return textureLod(efb, clamp(p, range.xy, range.zw) * spread.zw, 0.0); }
++void main() {
++    vec2 middle = first.xy + gl_FragCoord.xy * first.zw;
++    vec4 c = 0.25 * (at(middle - spread.xy) + at(middle + vec2(spread.x, -spread.y)) +
++                     at(middle + vec2(-spread.x, spread.y)) + at(middle + spread.xy));
++    vec4 steps = vec4(levels.rgb, max(levels.a, 1.0));
++    c = floor(clamp(c, 0.0, 1.0) * steps + 0.5) / steps;
++    outColor = vec4(c.rgb, levels.a > 0.0 ? c.a : 1.0);
++}
++)";
++
++struct CopyFastUniforms {
++    float first[4], spread[4], range[4], levels[4];
++};
++
+ struct CopyUniforms {
+     int32_t rect[4];
+     int32_t info[4];
+@@ -1119,8 +1161,56 @@
+   u.taps[1] = taps[1];
+   u.taps[2] = taps[2];
+   u.taps[3] = static_cast<float>(lineStep);
+-  const DkGpuAddr uniforms = stage_bytes(&u, sizeof(u), DK_UNIFORM_BUF_ALIGNMENT);
+-  if (!vertex || !fragment || samplerSlot < 0 || efbSlot < 0 || depthSlot < 0 || !uniforms) {
++  DkGpuAddr uniforms = stage_bytes(&u, sizeof(u), DK_UNIFORM_BUF_ALIGNMENT);
++  uint32_t uniformBytes = sizeof(u);
++  int32_t copySampler = samplerSlot;
++  const DkShader* drawn = fragment;
++  const float across = static_cast<float>(source.width) / static_cast<float>(width);
++  const float down = static_cast<float>(source.height) / static_cast<float>(height);
++  if (!piece && (format == 4 || format == 6) && across >= 1.0f && down >= 1.0f && across <= 8.0f && down <= 8.0f) {
++    static const DkShader* const fast = shader(ShaderStage::Fragment, kCopyFastFragment);
++    static Sampler linear = [] {
++      Sampler s;
++      dkSamplerDefaults(&s.sampler);
++      s.sampler.minFilter = s.sampler.magFilter = DkFilter_Linear;
++      s.sampler.wrapMode[0] = s.sampler.wrapMode[1] = DkWrapMode_ClampToEdge;
++      return s;
++    }();
++    // (two taps an axis, as far from the middle as gives the spread the box and
++    // the vertical taps have together: a box w wide has a variance of
++    // (w^2 - 1) / 12, the taps above and below add theirs, and the sampler's own
++    // filter counts for what is between two texels)
++    const float beside = taps[0] + taps[2], all = beside + taps[1];
++    const float step = static_cast<float>(lineStep);
++    const float varianceX = (across * across - 1.0f) / 12.0f;
++    const float varianceY = (down * down - 1.0f) / 12.0f + (all > 0.0f ? beside / all : 0.0f) * step * step;
++    CopyFastUniforms f{};
++    f.first[0] = static_cast<float>(source.x);
++    f.first[1] = static_cast<float>(source.y);
++    f.first[2] = across;
++    f.first[3] = down;
++    f.spread[0] = std::sqrt(std::max(varianceX - 0.2f, 0.0f));
++    f.spread[1] = std::sqrt(std::max(varianceY - 0.2f, 0.0f));
++    f.spread[2] = 1.0f / static_cast<float>(efb.image_width);
++    f.spread[3] = 1.0f / static_cast<float>(efb.image_height);
++    f.range[0] = static_cast<float>(source.x) + 0.5f;
++    f.range[1] = static_cast<float>(source.y) + 0.5f;
++    f.range[2] = static_cast<float>(source.x + source.width) - 0.5f;
++    f.range[3] = static_cast<float>(source.y + source.height) - 0.5f;
++    f.levels[0] = f.levels[2] = format == 4 ? 31.0f : 255.0f;
++    f.levels[1] = format == 4 ? 63.0f : 255.0f;
++    f.levels[3] = format == 4 || opaque ? 0.0f : 255.0f;
++    // (weights that do not add up to one brighten or darken: the loops do that)
++    const int32_t linearSlot = sampler_slot(linear);
++    const DkGpuAddr fastUniforms = stage_bytes(&f, sizeof(f), DK_UNIFORM_BUF_ALIGNMENT);
++    if (fast && linearSlot >= 0 && fastUniforms && std::fabs(all - 1.0f) < 0.02f) {
++      drawn = fast;
++      uniforms = fastUniforms;
++      uniformBytes = sizeof(f);
++      copySampler = linearSlot;
++    }
++  }
++  if (!vertex || !drawn || samplerSlot < 0 || efbSlot < 0 || depthSlot < 0 || !uniforms) {
+     // (no shader compiler, or out of descriptors: the plain scaled blit)
+     copy_texture(efb, 0, source, slot->texture, 0,
+                  piece ? DkImageRect{0, piece->first, 0, width, piece->rows, 1} : DkImageRect{0, 0, 0, width, height, 1},
+@@ -1141,11 +1231,11 @@
+     plain.alphaWrite = true;
+     plain.efbAlpha = true;
+     bind(pipeline_state(plain));
+-    const DkShader* shaders[] = {vertex, fragment};
++    const DkShader* shaders[] = {vertex, drawn};
+     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+-    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, uniforms, align_up(sizeof(u), DK_UNIFORM_BUF_ALIGNMENT));
++    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, uniforms, align_up(uniformBytes, DK_UNIFORM_BUF_ALIGNMENT));
+     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0,
+-                        dkMakeTextureHandle(static_cast<uint32_t>(efbSlot), static_cast<uint32_t>(samplerSlot)));
++                        dkMakeTextureHandle(static_cast<uint32_t>(efbSlot), static_cast<uint32_t>(copySampler)));
+     dkCmdBufBindTexture(cmd, DkStage_Fragment, 1,
+                         dkMakeTextureHandle(static_cast<uint32_t>(depthSlot), static_cast<uint32_t>(samplerSlot)));
+     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+@@ -1400,6 +1490,92 @@
+ }
+ 
+ 
++// ---------- a picture drawn into another, whole
++//
++// The frame goes from the EFB to its XFB and from there to the screen: two
++// passes of the 2D engine, 0.86 ms each at 720p (3.5 pixels a clock:
++// super-climax-heroes-nx testing run 3). Drawn as one triangle the same picture
++// goes through the 3D engine's sixteen.
++namespace {
++constexpr char kPictureFragment[] = R"(#version 460
++layout (location = 0) out vec4 outColor;
++layout (binding = 0) uniform sampler2D picture;
++layout (std140, binding = 0) uniform Picture {
++    vec4 place;  // uv = pixel * xy + zw
++    vec4 range;  // the uv of the outermost texels' middles
++};
++void main() {
++    outColor = textureLod(picture, clamp(gl_FragCoord.xy * place.xy + place.zw, range.xy, range.zw), 0.0);
++}
++)";
++
++struct PictureUniforms {
++  float place[4], range[4];
++};
++}  // namespace
++
++bool draw_picture(const Texture& image, TextureView& from, const DkImageRect& source, TextureView& to,
++                  const DkImageRect& target) {
++  const uint32_t fromWidth = image.image_width, fromHeight = image.image_height;
++  if (fromWidth == 0 || fromHeight == 0 || source.width == 0 || source.height == 0 || target.width == 0 ||
++      target.height == 0) {
++    return false;
++  }
++  static const DkShader* const vertex = shader(ShaderStage::Vertex, kCopyVertex);
++  static const DkShader* const fragment = shader(ShaderStage::Fragment, kPictureFragment);
++  static Sampler linear = [] {
++    Sampler s;
++    dkSamplerDefaults(&s.sampler);
++    s.sampler.minFilter = s.sampler.magFilter = DkFilter_Linear;
++    s.sampler.wrapMode[0] = s.sampler.wrapMode[1] = DkWrapMode_ClampToEdge;
++    return s;
++  }();
++  const int32_t samplerSlot = sampler_slot(linear);
++  const int32_t imageSlot = image_slot(from);
++  const float iw = 1.0f / static_cast<float>(fromWidth), ih = 1.0f / static_cast<float>(fromHeight);
++  PictureUniforms u{};
++  u.place[0] = static_cast<float>(source.width) / static_cast<float>(target.width) * iw;
++  u.place[1] = static_cast<float>(source.height) / static_cast<float>(target.height) * ih;
++  u.place[2] = static_cast<float>(source.x) * iw - static_cast<float>(target.x) * u.place[0];
++  u.place[3] = static_cast<float>(source.y) * ih - static_cast<float>(target.y) * u.place[1];
++  u.range[0] = (static_cast<float>(source.x) + 0.5f) * iw;
++  u.range[1] = (static_cast<float>(source.y) + 0.5f) * ih;
++  u.range[2] = (static_cast<float>(source.x + source.width) - 0.5f) * iw;
++  u.range[3] = (static_cast<float>(source.y + source.height) - 0.5f) * ih;
++  const DkGpuAddr uniforms = stage_bytes(&u, sizeof(u), DK_UNIFORM_BUF_ALIGNMENT);
++  if (!vertex || !fragment || samplerSlot < 0 || imageSlot < 0 || !uniforms) {
++    return false;
++  }
++  DkCmdBuf cmd = commands();
++  dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
++  bind_descriptor_sets();
++  const DkImageView* drawnInto = &to.view;
++  dkCmdBufBindRenderTargets(cmd, &drawnInto, 1, nullptr);
++  const DkViewport viewport{static_cast<float>(target.x), static_cast<float>(target.y), static_cast<float>(target.width),
++                            static_cast<float>(target.height), 0.0f, 1.0f};
++  dkCmdBufSetViewports(cmd, 0, &viewport, 1);
++  const DkScissor area{target.x, target.y, target.width, target.height};
++  dkCmdBufSetScissors(cmd, 0, &area, 1);
++  PixelState plain;  // no blending, no depth, every channel written, nothing culled
++  plain.depthTest = false;
++  plain.depthWrite = false;
++  plain.cull = CullMode::None;
++  plain.alphaWrite = true;
++  plain.efbAlpha = true;
++  bind(pipeline_state(plain));
++  const DkShader* shaders[] = {vertex, fragment};
++  dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
++  dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, uniforms, align_up(sizeof(u), DK_UNIFORM_BUF_ALIGNMENT));
++  dkCmdBufBindTexture(cmd, DkStage_Fragment, 0,
++                      dkMakeTextureHandle(static_cast<uint32_t>(imageSlot), static_cast<uint32_t>(samplerSlot)));
++  dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
++  dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
++  dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
++  dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
++  gx_rebind_all();
++  return true;
++}
++
+ // ---------- a picture laid over the screen, blended (an overlay fading out)
+ namespace {
+ constexpr char kBlendFragment[] = R"(#version 460
+--- a/src/platform/gpu/dk_resources_switch.cpp
++++ b/src/platform/gpu/dk_resources_switch.cpp
+@@ -1,12 +1,18 @@
+ // The GPU on deko3d: buffers, textures and views, and writes into them
+ // (dk.h).
+ //
+-// Each buffer and texture has a memory block of its own: a renderer makes its big
+-// buffers once and its textures as a game loads them. A pool can come if a
+-// measurement says so.
++// Each buffer has a memory block of its own: a renderer makes its big buffers
++// once. The textures a game loads share blocks (ImagePool): one of its own for
++// each meant memory taken from the heap, its cache lines cleaned and two calls to
++// the GPU driver, and a screen that brings a hundred new textures held the render
++// thread for 25 to 65 ms (super-climax-heroes-nx testing run 3).
+ #include "dk.h"
+ 
++#include <algorithm>
+ #include <cstring>
++#include <iterator>
++#include <map>
++#include <vector>
+ 
+ namespace dol::dk {
+ namespace {
+@@ -20,6 +26,71 @@
+   return dkMemBlockCreate(&maker);
+ }
+ 
++// The blocks textures share. First fit over the free parts, neighbours joined
++// again as they are freed; blocks are kept. Used by one thread at a time, as the
++// rest of the layer's lists are (the draw thread is drained before the render
++// thread makes an image).
++struct ImagePool {
++  static constexpr uint32_t kBlock = 16u << 20;
++  static constexpr uint32_t kLargest = 4u << 20;  // (larger ones: a block of their own)
++  static constexpr uint32_t kGrain = 1024;
++  struct Block {
++    DkMemBlock memory = nullptr;
++    std::map<uint32_t, uint32_t> free;  // offset, bytes
++  };
++  std::vector<Block> blocks;
++
++  bool grow() {
++    DkMemBlock memory = memory_block(kBlock, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
++    if (!memory)
++      return false;
++    blocks.push_back(Block{memory, {{0u, kBlock}}});
++    return true;
++  }
++
++  Allocation take(uint32_t bytes, uint32_t alignment) {
++    for (int round = 0; round < 2; ++round) {
++      for (Block& block : blocks) {
++        for (auto part = block.free.begin(); part != block.free.end(); ++part) {
++          const uint32_t from = part->first, end = from + part->second, at = align_up(from, alignment);
++          if (at + bytes > end)
++            continue;
++          block.free.erase(part);
++          if (at > from)
++            block.free[from] = at - from;
++          if (at + bytes < end)
++            block.free[at + bytes] = end - (at + bytes);
++          return {block.memory, at, bytes};
++        }
++      }
++      if (!grow())
++        break;
++    }
++    return {};
++  }
++
++  void give(DkMemBlock memory, uint32_t at, uint32_t bytes) {
++    for (Block& block : blocks) {
++      if (block.memory != memory)
++        continue;
++      auto next = block.free.lower_bound(at);
++      if (next != block.free.end() && at + bytes == next->first) {
++        bytes += next->second;
++        next = block.free.erase(next);
++      }
++      if (next != block.free.begin()) {
++        auto before = std::prev(next);
++        if (before->first + before->second == at) {
++          before->second += bytes;
++          return;
++        }
++      }
++      block.free[at] = bytes;
++      return;
++    }
++  }
++} g_imagePool;
++
+ // the bytes one row of `width` texels takes, and the rows a `height` makes,
+ // for a format's blocks (compressed formats are 4x4 blocks)
+ void row_layout(DkImageFormat format, uint32_t width, uint32_t height, uint32_t* row_bytes, uint32_t* rows) {
+@@ -56,6 +127,19 @@
+ 
+ } // namespace
+ 
++void image_pool_free(DkMemBlock block, uint32_t offset, uint32_t bytes) { g_imagePool.give(block, offset, bytes); }
++
++void image_pool_reserve(uint32_t blocks) {
++  while (g_imagePool.blocks.size() < blocks && g_imagePool.grow()) {
++  }
++}
++
++void image_pool_destroy() {
++  for (const ImagePool::Block& block : g_imagePool.blocks)
++    dkMemBlockDestroy(block.memory);
++  g_imagePool.blocks.clear();
++}
++
+ // ---------- buffers
+ 
+ Buffer create_buffer(uint32_t size, bool readback) {
+@@ -136,8 +220,8 @@
+   DkImageLayout layout;
+ 
+   texture.format = format;
+-  texture.width = width;
+-  texture.height = height;
++  texture.width = texture.image_width = width;
++  texture.height = texture.image_height = height;
+   texture.layers = layers ? layers : 1;
+   texture.mip_levels = mip_levels ? mip_levels : 1;
+   texture.samples = samples ? samples : 1;
+@@ -169,6 +253,18 @@
+     maker.tileSize = static_cast<DkTileSize>(tile);
+   }
+   dkImageLayoutInitialize(&layout, &maker);
++  // (what is drawn into keeps a block of its own: few, large, made once)
++  if (const uint64_t bytes = dkImageLayoutGetSize(&layout); flags == 0 && bytes <= ImagePool::kLargest) {
++    const uint32_t alignment = std::max(dkImageLayoutGetAlignment(&layout), ImagePool::kGrain);
++    const Allocation part = g_imagePool.take(align_up(static_cast<uint32_t>(bytes), ImagePool::kGrain), alignment);
++    if (part) {
++      texture.block = part.block;
++      texture.pooled_at = part.offset;
++      texture.pooled_bytes = part.size;
++      dkImageInitialize(&texture.image, &layout, texture.block, texture.pooled_at);
++      return texture;
++    }
++  }
+   texture.block = memory_block(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)),
+                                DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+   if (!texture.block) {
+@@ -180,7 +276,10 @@
+ }
+ 
+ void destroy(Texture& texture) {
+-  retire(texture.block);  // (freed when this frame has finished on the GPU)
++  if (texture.pooled_bytes)
++    retire_pooled(texture.block, texture.pooled_at, texture.pooled_bytes);
++  else
++    retire(texture.block);  // (freed when this frame has finished on the GPU)
+   texture = Texture{};
+ }
+ 
+@@ -224,6 +323,45 @@
+     retire(own);
+ }
+ 
++void write_levels(const Texture& texture, uint32_t levels, const void* data, uint32_t size) {
++  Allocation staging = stage(size, 256);
++  if (!staging) {
++    // (the frame's staging is full: a level at a time, each finds its own way)
++    const uint8_t* from = static_cast<const uint8_t*>(data);
++    for (uint32_t mip = 0; mip < levels; ++mip) {
++      const uint32_t w = std::max(texture.width >> mip, 1u), h = std::max(texture.height >> mip, 1u);
++      uint32_t row_bytes, rows;
++      row_layout(texture.format, w, h, &row_bytes, &rows);
++      write_texture(texture, mip, 0, 0, 0, w, h, from, row_bytes * rows, 0);
++      from += row_bytes * rows;
++    }
++    return;
++  }
++  std::memcpy(staging.cpu(), data, size);
++  DkCmdBuf cmd = commands();
++  upload_barrier(cmd);
++  uint32_t offset = 0;
++  for (uint32_t mip = 0; mip < levels; ++mip) {
++    const uint32_t w = std::max(texture.width >> mip, 1u), h = std::max(texture.height >> mip, 1u);
++    uint32_t row_bytes, rows;
++    row_layout(texture.format, w, h, &row_bytes, &rows);
++    if (offset + row_bytes * rows > size)
++      break;
++    DkImageView view;
++    dkImageViewDefaults(&view, &texture.image);
++    view.mipLevelOffset = static_cast<uint8_t>(mip);
++    view.mipLevelCount = 1;
++    DkCopyBuf copy{};
++    copy.addr = staging.gpu() + offset;
++    copy.rowLength = row_bytes;
++    copy.imageHeight = rows;
++    const DkImageRect rect = {0, 0, 0, w, h, 1};
++    dkCmdBufCopyBufferToImage(cmd, &copy, &view, &rect, 0);
++    offset += row_bytes * rows;
++  }
++  upload_barrier(cmd);
++}
++
+ TextureView make_view(const Texture& texture, uint32_t base_mip, uint32_t mip_count, uint32_t base_layer,
+                       uint32_t layer_count, DkImageFormat format) {
+   TextureView view;
+--- a/src/platform/gpu/gx_native_switch.cpp
++++ b/src/platform/gpu/gx_native_switch.cpp
+@@ -63,7 +63,8 @@
+ };
+ // - WiinxPortMenuFrameskip: at each frame's end, 1 to let the renderer leave
+ //   the next frame undrawn when it is behind (never two in a row), 2 to leave
+-//   every other frame undrawn, 0 never.
++//   every other frame undrawn, 0 never; 3 to draw a frame each 30 ms and none
++//   between (a game run faster than the screen behind its splash: WiinxViSpeed).
+ extern "C" uint32_t WiinxPortMenuFrameskip() __attribute__((weak));
+ // - WiinxPortMenuIdlePresent: true while the game wants frames presented even
+ //   when it presents none (its splash and loading bar during the first load).
+@@ -924,6 +925,8 @@
+     // (last, so that the first frame follows at once: the boot splash, when the
+     // game has one, stayed on the screen until now, and its framebuffer goes
+     // only when deko3d's swapchain is about to take the window)
++    // (what textures share, before the game asks for any: 64 MB)
++    dk::image_pool_reserve(4);
+     if (!dk::initialize_screen(DkImageFormat_RGBA8_Unorm, [] { SwitchBootSplashRelease(); })) {
+       return false;
+     }
+@@ -1323,9 +1326,9 @@
+           uint32_t imageWidth = 0, imageHeight = 0;
+           dk::screen_image_size(&imageWidth, &imageHeight);
+           xfb->image = dk::create_texture(DkImageFormat_RGBA8_Unorm, imageWidth, imageHeight, 1, 1, 1, dk::TextureRender);
+-        if (xfb->image.block) {
+-          xfb->view = dk::make_view(xfb->image);
+-        }
++          if (xfb->image.block) {
++            xfb->view = dk::make_view(xfb->image);
++          }
+         }
+         xfb->address = address;
+       }
+@@ -1333,8 +1336,10 @@
+       xfb->width = r.width;
+       xfb->height = r.height;
+       if (x1 > x0 && y1 > y0 && xfb->image.block) {
+-        dk::copy_texture(r.efb, 0, DkImageRect{x0, y0, 0, x1 - x0, y1 - y0, 1}, xfb->image, 0,
+-                         DkImageRect{0, 0, 0, r.width, r.height, 1}, /*filter=*/true);
++        const DkImageRect source{x0, y0, 0, x1 - x0, y1 - y0, 1}, target{0, 0, 0, r.width, r.height, 1};
++        if (!dk::draw_picture(r.efb, r.efbView, source, xfb->view, target)) {
++          dk::copy_texture(r.efb, 0, source, xfb->image, 0, target, /*filter=*/true);
++        }
+       }
+     }
+   }
+@@ -1553,7 +1558,9 @@
+     }
+     // (through the post pass when the player asked for FXAA or sharpening)
+     if (!dk::post_present(shown->view, shown->width, shown->height, shown->image.width, shown->image.height,
+-                          r.screenView, across, screen.height, left)) {
++                          r.screenView, across, screen.height, left) &&
++        !dk::draw_picture(shown->image, shown->view, DkImageRect{0, 0, 0, shown->width, shown->height, 1}, r.screenView,
++                          DkImageRect{left, 0, 0, across, screen.height, 1})) {
+       dk::copy_texture(shown->image, 0, DkImageRect{0, 0, 0, shown->width, shown->height, 1}, screen, 0,
+                        DkImageRect{left, 0, 0, across, screen.height, 1}, /*filter=*/true);
+     }
+@@ -2044,6 +2051,14 @@
+       const uint32_t mode = WiinxPortMenuFrameskip ? WiinxPortMenuFrameskip() : 0u;
+       const bool behind = g_thread.gameWaiting != 0 && ticks_us(r.frameBusy) > kSkipAboveUs;
+       r.skip = mode == 2 ? !r.skip : mode == 1 && !r.skip && behind;
++      if (mode == 3) {
++        static uint64_t drawn = 0;
++        const uint64_t now = armGetSystemTick();
++        r.skip = ticks_us(now - drawn) < 30000;
++        if (!r.skip) {
++          drawn = now;
++        }
++      }
+       r.frameBusy = 0;
+     }
+     // (a frame queues hundreds of packets - one before every display list
